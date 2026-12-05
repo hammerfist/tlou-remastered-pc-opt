@@ -877,6 +877,22 @@ void SignalEop(const PM4CmdEventWriteEop& eop) {
 
 // gow3: end-of-pipe/-shader events run in order with the draws (Rasterizer::RunInOrder: on
 // the draw recording thread when the draw pipeline is in use).
+// gow3 5 Dec 2026: GOW3_RAYCAST_FLUSH=lazy for end-of-pipe events and compute releases alike
+// (each submission costs the draw recording thread a wait for the Vulkan recording thread and the
+// driver's submit; readbacks that the guest then waits for are sent by Process's idle loop,
+// HasUnsubmittedReadback).
+static bool LazyRaycastFlush() {
+    static const bool lazy = [] {
+        const char* env = std::getenv("GOW3_RAYCAST_FLUSH");
+        const bool on = env && std::string_view{env} == "lazy";
+        if (on) {
+            std::printf("Ray-cast readbacks: submitted lazily (GOW3_RAYCAST_FLUSH=lazy)\n");
+        }
+        return on;
+    }();
+    return lazy;
+}
+
 void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // GOW3_TEST_CP_STALL=<ms>:<seconds> (tests): every <seconds> one end-of-pipe event waits <ms>
     // first, like a shader compile on this thread (the FrameBegin m_gfxEopTick crash reports
@@ -1021,11 +1037,7 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
             // Radeon iGPU the GPU idles ~0.4 ms at every submission boundary. When the guest
             // blocks on the fence before submitting more, the idle loop in Process flushes them
             // at once (HasUnsubmittedReadback); otherwise they go with the next submission.
-            static const bool lazy_flush = [] {
-                const char* env = std::getenv("GOW3_RAYCAST_FLUSH");
-                return env && std::string_view{env} == "lazy";
-            }();
-            if (results_pending && !lazy_flush) {
+            if (results_pending && !LazyRaycastFlush()) {
                 rasterizer.Flush();
             }
             return;
@@ -1104,8 +1116,10 @@ void RunComputeReleaseMem(Vulkan::Rasterizer& rasterizer, const u8* data) {
         if (cache.DeferUntilLastReadback(std::move(deferred_signal), label,
                                          qword ? release.packet.DataQWord() : release.packet.DataDWord(),
                                          qword ? 8 : 4)) {
-            if (results_pending) {
-                rasterizer.Flush(); // the GPU starts on them now (RunEventWriteEop)
+            // The GPU starts on them now (RunEventWriteEop); GOW3_RAYCAST_FLUSH=lazy leaves them
+            // in the command buffer here too.
+            if (results_pending && !LazyRaycastFlush()) {
+                rasterizer.Flush();
             }
             return;
         }
