@@ -1,0 +1,102 @@
+# Windows build of the runtime (gow3_pc/out/gow3-probe.exe) with MSYS2 CLANG64, for testing the
+# CPU-side optimizations. Two variants:
+#   generic  x86-64 as the releases (any CPU the README lists), Windows heap
+#   v3       -march=x86-64-v3 (Haswell / Ryzen and newer: AVX2, BMI2, FMA) and mimalloc for C++
+# Both force link-time optimization: build.sh turns LTO off when pgo/tlou.profdata (git-ignored)
+# is missing, which is always the case here.
+# The artifact is a gow3_pc/out folder (runtime and the CLANG64 DLLs it loads) to copy over an
+# existing release's gow3_pc/out; it carries none of the release's other files.
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: generic
+            arch: ""
+            mimalloc: "OFF"
+          - variant: v3
+            arch: x86-64-v3
+            mimalloc: "ON"
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Keep line endings (the FSR-Vulkan patches need LF)
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            git patch
+          pacboy: >-
+            toolchain:p cmake:p ninja:p pkgconf:p python:p
+            vulkan-headers:p vulkan-loader:p vulkan-memory-allocator:p glslang:p
+            sdl3:p fmt:p boost:p robin-map:p xxhash:p ffmpeg:p zydis:p
+            spirv-tools:p spirv-headers:p spirv-cross:p mimalloc:p
+
+      - name: Build the runtime
+        env:
+          GOW3_PGO: "off"
+          GOW3_LTO: "ON"
+          GOW3_ARCH: ${{ matrix.arch }}
+          GOW3_MIMALLOC: ${{ matrix.mimalloc }}
+        run: |
+          git config --global --add safe.directory "$(pwd)"
+          if ! bash gow3_pc/build.sh; then
+            tail -200 gow3_pc/out/gpu-build.log || true
+            exit 1
+          fi
+
+      - name: Stage gow3_pc/out
+        run: |
+          stage=artifact/gow3_pc/out
+          mkdir -p "$stage"
+          llvm-strip --strip-debug -o "$stage/gow3-probe.exe" gow3_pc/out/gow3-probe.exe
+          cp gow3_pc/out/gow3-gpu-capabilities.exe "$stage/"
+          ldd gow3_pc/out/gow3-probe.exe | awk '/clang64/ {print $3}' | sort -u | while read -r dll; do
+            cp "$dll" "$stage/"
+          done
+          {
+            echo "Variant: ${{ matrix.variant }} (arch '${{ matrix.arch }}', mimalloc ${{ matrix.mimalloc }})"
+            echo "Commit: $GITHUB_SHA"
+            echo "Copy this gow3_pc folder over the same folder of a TLOU-Remastered-windows release."
+          } > artifact/BUILD-INFO.txt
+          ls -la "$stage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tlou-runtime-${{ matrix.variant }}
+          path: artifact
+          if-no-files-found: error
+
+      - name: Build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.variant }}
+          path: gow3_pc/out/gpu-build.log
+          if-no-files-found: ignore

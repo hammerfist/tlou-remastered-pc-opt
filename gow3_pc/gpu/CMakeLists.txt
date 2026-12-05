@@ -18,6 +18,20 @@ add_compile_options(-fmacro-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=gpu)
 # profile). Covers gow3gpu and the static libraries linked into it. No -march: the same build
 # runs on the Steam Deck.
 option(GOW3_LTO "Link-time optimization of gow3gpu" ON)
+# GOW3_ARCH: an x86-64 level or CPU for every target here (empty: the generic x86-64 build,
+# which also runs on the Steam Deck and on Sandy Bridge). x86-64-v3 (Haswell, Ryzen and newer:
+# AVX2, BMI1/2, FMA, F16C, LZCNT, MOVBE) lets the compiler vectorize the GPU threads' copies,
+# hashes and scans with 256-bit registers; such a build stops at start on older CPUs, so it ships
+# as a variant of its own.
+set(GOW3_ARCH "" CACHE STRING "-march for every target (empty: generic x86-64; e.g. x86-64-v3)")
+if (GOW3_ARCH)
+    add_compile_options(-march=${GOW3_ARCH})
+    add_link_options(-march=${GOW3_ARCH})
+    message(STATUS "gow3: -march=${GOW3_ARCH}")
+endif()
+# GOW3_MIMALLOC (Windows): C++ new/delete of the whole executable through mimalloc
+# (mimalloc_new_delete.cpp; MSYS2 package mingw-w64-clang-x86_64-mimalloc).
+option(GOW3_MIMALLOC "C++ allocations through mimalloc (Windows)" OFF)
 set(GOW3_PGO "off" CACHE STRING "Profile-guided optimization: off, generate, use")
 set(GOW3_PGO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../pgo" CACHE PATH "Profile directory")
 if (GOW3_LTO)
@@ -226,6 +240,16 @@ if (WIN32)
     target_compile_options(gow3-probe PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror>)
     target_include_directories(gow3-probe PRIVATE .. ../src)
     target_link_libraries(gow3-probe PRIVATE gow3gpu atrac9 onecore bcrypt ws2_32 -pthread)
+    if (GOW3_MIMALLOC)
+        find_package(mimalloc CONFIG REQUIRED)
+        target_sources(gow3-probe PRIVATE mimalloc_new_delete.cpp)
+        if (TARGET mimalloc-static)
+            target_link_libraries(gow3-probe PRIVATE mimalloc-static)
+        else()
+            target_link_libraries(gow3-probe PRIVATE mimalloc)
+        endif()
+        message(STATUS "gow3: C++ allocations through mimalloc")
+    endif()
     # The PS4 range (64 GiB - 1 TiB) must stay free: no high-entropy ASLR for heaps and stacks.
     # The guest main thread runs on the process stack: 16 MiB, committed (no stack probes).
     target_link_options(gow3-probe PRIVATE -Wl,--disable-high-entropy-va "SHELL:-Xlinker --stack -Xlinker 16777216,16777216")

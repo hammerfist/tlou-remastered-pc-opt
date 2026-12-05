@@ -30,8 +30,9 @@ MINGW*|MSYS*)
     if [[ $pgo == use ]]; then lto=${GOW3_LTO:-ON}; else lto=${GOW3_LTO:-OFF}; fi
     cmake -S gpu -B out/gpu -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGOW3_PGO="$pgo" \
         -DGOW3_PGO_DIR="$(cygpath -m "$PWD/pgo")" -DGOW3_LTO="$lto" \
+        -DGOW3_ARCH="${GOW3_ARCH:-}" -DGOW3_MIMALLOC="${GOW3_MIMALLOC:-OFF}" \
         -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ >/dev/null
-    echo "GPU library and loader: PGO $pgo, LTO $lto"
+    echo "GPU library and loader: PGO $pgo, LTO $lto, arch ${GOW3_ARCH:-generic}, mimalloc ${GOW3_MIMALLOC:-OFF}"
     if ! ninja -C out/gpu gow3-probe gow3-gpu-capabilities > out/gpu-build.log 2>&1; then
         grep -v '^\[' out/gpu-build.log | tail -40 >&2
         echo 'Build failed (full log: out/gpu-build.log)' >&2; exit 1
@@ -84,7 +85,7 @@ for patch in gpu/patches/fsr-vulkan/*.patch; do
     fi
 done
 cmake -S gpu -B out/gpu -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGOW3_PGO="$pgo" \
-    -DGOW3_LTO="${GOW3_LTO:-ON}" -DGOW3_PGO_DIR="$PWD/pgo" >/dev/null
+    -DGOW3_LTO="${GOW3_LTO:-ON}" -DGOW3_PGO_DIR="$PWD/pgo" -DGOW3_ARCH="${GOW3_ARCH:-}" >/dev/null
 echo "GPU library: PGO $pgo, LTO ${GOW3_LTO:-ON}"
 # A failed GPU build must stop here: an older libgow3gpu.so would otherwise be used silently.
 if ! ninja -C out/gpu gow3gpu > out/gpu-build.log 2>&1; then
