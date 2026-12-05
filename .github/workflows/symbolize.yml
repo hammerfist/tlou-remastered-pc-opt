@@ -1,0 +1,40 @@
+# Source lines (with inlined frames) for profiler addresses of a CI build: llvm-symbolizer of the
+# runner's LLVM against the release's unstripped gow3-probe.exe (tlou-symbols-*.zip).
+# addresses: offsets into gow3-probe.exe (as the profiler prints them), separated by spaces.
+name: Symbolize
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag whose symbols zip to use (e.g. ci-7-generic)
+        required: true
+      addresses:
+        description: Image offsets, space separated (0x...)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  symbolize:
+    runs-on: windows-latest
+    steps:
+      - name: Symbolize
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          ADDRESSES: ${{ inputs.addresses }}
+        run: |
+          gh release download $env:TAG --repo "${{ github.repository }}" --pattern 'tlou-symbols-*' --dir sym
+          Expand-Archive (Get-ChildItem sym\*.zip).FullName sym\x
+          $tool = (Get-Command llvm-symbolizer -ErrorAction SilentlyContinue).Source
+          if (-not $tool) { $tool = 'C:\Program Files\LLVM\bin\llvm-symbolizer.exe' }
+          & $tool --version | Select-Object -First 2
+          $base = [UInt64]'0x140000000'
+          $list = $env:ADDRESSES -split '\s+' | Where-Object { $_ } | ForEach-Object {
+            '0x{0:x}' -f ($base + [Convert]::ToUInt64($_.Replace('0x', ''), 16)) }
+          "=== BEGIN"
+          $list | & $tool --obj=sym\x\gow3-probe.exe --inlining --functions=short --demangle --relativenames
+          "=== END"
