@@ -474,6 +474,7 @@ u32 Gow3DisplayRefreshHz() {
 #ifdef GOW3_PGO_LLVM
 extern "C" int __llvm_profile_write_file(void);
 extern "C" void __llvm_profile_reset_counters(void);
+extern "C" void __llvm_profile_set_filename(const char* name);
 #define __gcov_dump __llvm_profile_write_file
 #define __gcov_reset __llvm_profile_reset_counters
 #else
@@ -484,6 +485,23 @@ extern "C" void __gcov_reset(void);
 // exit), which skips the profile write at exit. Write every 30 s and reset: the files sum the
 // intervals.
 static void StartProfileWriter() {
+#if defined(GOW3_PGO_LLVM) && defined(_WIN32)
+    // A build made elsewhere (CI) has that machine's GOW3_PGO_DIR compiled in. Unless
+    // LLVM_PROFILE_FILE names a place, the profile goes to pgo\ beside the executable, one file
+    // per build (%m) that each write merges into, so every session of a player adds to it.
+    if (!std::getenv("LLVM_PROFILE_FILE")) {
+        static std::string name;
+        char path[MAX_PATH * 4]{};
+        const DWORD length = GetModuleFileNameA(nullptr, path, DWORD(sizeof(path)));
+        if (length != 0 && length < sizeof(path)) {
+            name = path;
+            name.resize(name.find_last_of("\\/") + 1);
+            name += "pgo\\tlou-%m.profraw";
+            __llvm_profile_set_filename(name.c_str());
+            std::printf("PGO: profile file %s\n", name.c_str());
+        }
+    }
+#endif
     std::thread([] {
         Common::SetCurrentThreadName("gow3:pgo");
         for (;;) {

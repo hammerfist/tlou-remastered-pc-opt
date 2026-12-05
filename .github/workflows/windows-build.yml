@@ -1,9 +1,12 @@
 # Windows build of the runtime (gow3_pc/out/gow3-probe.exe) with MSYS2 CLANG64, for testing the
-# CPU-side optimizations. Two variants:
-#   generic  x86-64 as the releases (any CPU the README lists), Windows heap
-#   v3       -march=x86-64-v3 (Haswell / Ryzen and newer: AVX2, BMI2, FMA) and mimalloc for C++
-# Both force link-time optimization: build.sh turns LTO off when pgo/tlou.profdata (git-ignored)
-# is missing, which is always the case here.
+# CPU-side optimizations. All variants target plain x86-64 (any CPU the README lists, no AVX):
+#   generic           Windows heap
+#   generic-mimalloc  mimalloc for C++ new/delete
+#   pgo-generate      instrumented build: run it in the heavy areas, it writes pgo\tlou-*.profraw
+#                     next to gow3-probe.exe. Slower than the others; for recording only.
+# generic and generic-mimalloc use profile-guided optimization when recordings are committed in
+# gow3_pc/pgo-input (*.profraw, or a merged tlou.profdata): they are merged into
+# gow3_pc/pgo/tlou.profdata (git-ignored) before the build. LTO is on for both either way.
 # Each build is published as a pre-release (ci-<run>-<variant>) whose zip holds a gow3_pc/out
 # folder (runtime and the CLANG64 DLLs it loads) to copy over an existing release's gow3_pc/out;
 # it carries none of the release's other files.
@@ -32,9 +35,15 @@ jobs:
           - variant: generic
             arch: ""
             mimalloc: "OFF"
-          - variant: v3
-            arch: x86-64-v3
+            pgo: auto
+          - variant: generic-mimalloc
+            arch: ""
             mimalloc: "ON"
+            pgo: auto
+          - variant: pgo-generate
+            arch: ""
+            mimalloc: "OFF"
+            pgo: generate
     defaults:
       run:
         shell: msys2 {0}
@@ -64,12 +73,26 @@ jobs:
 
       - name: Build the runtime
         env:
-          GOW3_PGO: "off"
-          GOW3_LTO: "ON"
           GOW3_ARCH: ${{ matrix.arch }}
           GOW3_MIMALLOC: ${{ matrix.mimalloc }}
         run: |
           git config --global --add safe.directory "$(pwd)"
+          if [[ "${{ matrix.pgo }}" == generate ]]; then
+            # Instrumentation and LTO together only lengthen the link; the profile is the point.
+            export GOW3_PGO=generate GOW3_LTO=OFF
+          else
+            export GOW3_LTO=ON GOW3_PGO=off
+            mkdir -p gow3_pc/pgo
+            shopt -s nullglob
+            raws=(gow3_pc/pgo-input/*.profraw)
+            datas=(gow3_pc/pgo-input/*.profdata)
+            if (( ${#raws[@]} + ${#datas[@]} )); then
+              llvm-profdata merge -o gow3_pc/pgo/tlou.profdata "${raws[@]}" "${datas[@]}"
+              llvm-profdata show gow3_pc/pgo/tlou.profdata | tail -5
+              export GOW3_PGO=use
+            fi
+          fi
+          echo "PGO=$GOW3_PGO LTO=$GOW3_LTO" | tee pgo-mode.txt
           # The runner also has an MSYS2 of its own in C:\msys64, which msys2-env.sh would put first
           # on PATH: its tools then start against this installation's msys-2.0.dll and die with
           # status 127 and no message (cp after the link). Point it at this installation.
@@ -98,7 +121,7 @@ jobs:
             cp "$dll" "$stage/"
           done
           {
-            echo "Variant: ${{ matrix.variant }} (arch '${{ matrix.arch }}', mimalloc ${{ matrix.mimalloc }})"
+            echo "Variant: ${{ matrix.variant }} (arch '${{ matrix.arch }}', mimalloc ${{ matrix.mimalloc }}, $(cat pgo-mode.txt))"
             echo "Commit: $GITHUB_SHA"
             echo "Copy this gow3_pc folder over the same folder of a TLOU-Remastered-windows release."
           } > artifact/BUILD-INFO.txt
@@ -114,7 +137,8 @@ jobs:
           $sha = "${{ github.sha }}".Substring(0, 7)
           $tag = "ci-${{ github.run_number }}-${{ matrix.variant }}"
           $zip = "tlou-runtime-${{ matrix.variant }}-$sha.zip"
+          $mode = (Get-Content pgo-mode.txt -Raw).Trim()
           Compress-Archive -Path artifact/* -DestinationPath $zip
           gh release create $tag $zip --repo "${{ github.repository }}" --target "${{ github.sha }}" --prerelease `
             --title "CI ${{ github.run_number }} ${{ matrix.variant }} ($sha)" `
-            --notes "Variant ${{ matrix.variant }}: arch '${{ matrix.arch }}', mimalloc ${{ matrix.mimalloc }}, LTO on. Copy the gow3_pc folder of the zip over the same folder of a TLOU-Remastered-windows release."
+            --notes "Variant ${{ matrix.variant }}: arch '${{ matrix.arch }}', mimalloc ${{ matrix.mimalloc }}, $mode. Copy the gow3_pc folder of the zip over the same folder of a TLOU-Remastered-windows release."
