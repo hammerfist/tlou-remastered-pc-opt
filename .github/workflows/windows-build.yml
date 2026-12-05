@@ -120,6 +120,11 @@ jobs:
             echo "Copy this gow3_pc folder over the same folder of a TLOU-Remastered-windows release."
           } > artifact/BUILD-INFO.txt
           ls -la "$stage"
+          # The same executable with its debug information, to symbolize what the built-in profiler
+          # (Start-TLOU-Profile.cmd) records with the stripped one: same code, same addresses.
+          mkdir -p symbols
+          cp gow3_pc/out/gow3-probe.exe symbols/
+          ls -la symbols
 
       # A pre-release of this repository rather than an Actions artifact: the account's artifact
       # storage can be full, release assets are stored apart from it.
@@ -132,7 +137,9 @@ jobs:
           $tag = "ci-${{ github.run_number }}-${{ matrix.variant }}"
           $zip = "tlou-runtime-${{ matrix.variant }}-$sha.zip"
           $mode = (Get-Content pgo-mode.txt -Raw).Trim()
+          $symbols = "tlou-symbols-${{ matrix.variant }}-$sha.zip"
           Compress-Archive -Path artifact/* -DestinationPath $zip
-          gh release create $tag $zip --repo "${{ github.repository }}" --target "${{ github.sha }}" --prerelease `
+          Compress-Archive -Path symbols/* -DestinationPath $symbols
+          gh release create $tag $zip $symbols --repo "${{ github.repository }}" --target "${{ github.sha }}" --prerelease `
             --title "CI ${{ github.run_number }} ${{ matrix.variant }} ($sha)" `
-            --notes "Variant ${{ matrix.variant }}: arch '${{ matrix.arch }}', $mode. Copy the gow3_pc folder of the zip over the same folder of a TLOU-Remastered-windows release."
+            --notes "Variant ${{ matrix.variant }}: arch '${{ matrix.arch }}', $mode. Copy the gow3_pc folder of the runtime zip over the same folder of a TLOU-Remastered-windows release. The symbols zip (unstripped gow3-probe.exe) is only for reading profiler output; do not install it."
