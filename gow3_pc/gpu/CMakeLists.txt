@@ -30,6 +30,11 @@ if (DEFINED ENV{GOW3_FORCE_FRAME_STATS} AND "$ENV{GOW3_FORCE_FRAME_STATS}" STREQ
     add_compile_definitions(GOW3_FORCE_FRAME_STATS)
     message(STATUS "gow3: GOW3_FRAME_STATS on by default")
 endif()
+# Diagnostics build (environment GOW3_FORCE_STEADY_PROFILE=1): the launcher's profile switch writes
+# periodic profiler reports of all frames, not the slow frames only.
+if (DEFINED ENV{GOW3_FORCE_STEADY_PROFILE} AND "$ENV{GOW3_FORCE_STEADY_PROFILE}" STREQUAL "1")
+    add_compile_definitions(GOW3_FORCE_STEADY_PROFILE)
+endif()
 if (GOW3_ARCH)
     add_compile_options(-march=${GOW3_ARCH})
     add_link_options(-march=${GOW3_ARCH})

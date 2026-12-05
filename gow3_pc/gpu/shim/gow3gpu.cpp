@@ -470,13 +470,21 @@ u32 Gow3DisplayRefreshHz() {
     return hz;
 }
 
-#if defined(GOW3_FORCE_FRAME_STATS) && defined(_WIN32)
-// Diagnostics build: GOW3_FRAME_STATS on unless the environment says otherwise. Set by a static
-// initializer, before main: every reader of the variable caches it on first use, later.
-[[maybe_unused]] static const int force_frame_stats = [] {
+#if (defined(GOW3_FORCE_FRAME_STATS) || defined(GOW3_FORCE_STEADY_PROFILE)) && defined(_WIN32)
+// Diagnostics builds, for players who start the game from the launcher. Set by a static
+// initializer, before main: every reader of these variables caches them on first use, later.
+[[maybe_unused]] static const int force_diagnostics = [] {
+#ifdef GOW3_FORCE_FRAME_STATS
+    // GOW3_FRAME_STATS on unless the environment says otherwise.
     if (!std::getenv("GOW3_FRAME_STATS")) {
         _putenv_s("GOW3_FRAME_STATS", "1");
     }
+#endif
+#ifdef GOW3_FORCE_STEADY_PROFILE
+    // The launcher's profile switch records slow frames only (GOW3_PROFILE_STALLS=1); this build
+    // writes the periodic reports of every frame instead.
+    _putenv_s("GOW3_PROFILE_STALLS", "0");
+#endif
     return 0;
 }();
 #endif
