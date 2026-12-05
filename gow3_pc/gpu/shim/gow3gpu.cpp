@@ -470,6 +470,17 @@ u32 Gow3DisplayRefreshHz() {
     return hz;
 }
 
+#if defined(GOW3_FORCE_FRAME_STATS) && defined(_WIN32)
+// Diagnostics build: GOW3_FRAME_STATS on unless the environment says otherwise. Set by a static
+// initializer, before main: every reader of the variable caches it on first use, later.
+[[maybe_unused]] static const int force_frame_stats = [] {
+    if (!std::getenv("GOW3_FRAME_STATS")) {
+        _putenv_s("GOW3_FRAME_STATS", "1");
+    }
+    return 0;
+}();
+#endif
+
 #ifdef GOW3_PGO_GENERATE
 #ifdef GOW3_PGO_LLVM
 extern "C" int __llvm_profile_write_file(void);

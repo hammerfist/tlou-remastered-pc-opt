@@ -24,6 +24,12 @@ option(GOW3_LTO "Link-time optimization of gow3gpu" ON)
 # hashes and scans with 256-bit registers; such a build stops at start on older CPUs, so it ships
 # as a variant of its own.
 set(GOW3_ARCH "" CACHE STRING "-march for every target (empty: generic x86-64; e.g. x86-64-v3)")
+# Diagnostics build (environment GOW3_FORCE_FRAME_STATS=1 when configuring): the runtime turns on
+# GOW3_FRAME_STATS itself, for players who start the game from the launcher, which cannot set it.
+if (DEFINED ENV{GOW3_FORCE_FRAME_STATS} AND "$ENV{GOW3_FORCE_FRAME_STATS}" STREQUAL "1")
+    add_compile_definitions(GOW3_FORCE_FRAME_STATS)
+    message(STATUS "gow3: GOW3_FRAME_STATS on by default")
+endif()
 if (GOW3_ARCH)
     add_compile_options(-march=${GOW3_ARCH})
     add_link_options(-march=${GOW3_ARCH})

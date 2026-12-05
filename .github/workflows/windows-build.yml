@@ -3,6 +3,8 @@
 #   generic       the runtime to play with
 #   pgo-generate  instrumented build: run it in the heavy areas, it writes pgo\tlou-*.profraw
 #                 next to gow3-probe.exe. Slower than generic; for recording only.
+#   frame-stats   generic with GOW3_FRAME_STATS on by default (5 s statistics and per-stall
+#                 lines in the game's log, analysis\tlou\boot.log with the launcher); diagnostics.
 # generic uses profile-guided optimization when recordings are committed in gow3_pc/pgo-input
 # (*.profraw, or a merged tlou.profdata): they are merged into gow3_pc/pgo/tlou.profdata
 # (git-ignored) before the build. LTO is on either way.
@@ -39,6 +41,10 @@ jobs:
           - variant: pgo-generate
             arch: ""
             pgo: generate
+          - variant: frame-stats
+            arch: ""
+            pgo: auto
+            frame_stats: "1"
     defaults:
       run:
         shell: msys2 {0}
@@ -69,6 +75,7 @@ jobs:
       - name: Build the runtime
         env:
           GOW3_ARCH: ${{ matrix.arch }}
+          GOW3_FORCE_FRAME_STATS: ${{ matrix.frame_stats }}
         run: |
           git config --global --add safe.directory "$(pwd)"
           if [[ "${{ matrix.pgo }}" == generate ]]; then
