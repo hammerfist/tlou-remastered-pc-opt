@@ -4,14 +4,18 @@
 #   v3       -march=x86-64-v3 (Haswell / Ryzen and newer: AVX2, BMI2, FMA) and mimalloc for C++
 # Both force link-time optimization: build.sh turns LTO off when pgo/tlou.profdata (git-ignored)
 # is missing, which is always the case here.
-# The artifact is a gow3_pc/out folder (runtime and the CLANG64 DLLs it loads) to copy over an
-# existing release's gow3_pc/out; it carries none of the release's other files.
+# Each build is published as a pre-release (ci-<run>-<variant>) whose zip holds a gow3_pc/out
+# folder (runtime and the CLANG64 DLLs it loads) to copy over an existing release's gow3_pc/out;
+# it carries none of the release's other files.
 name: Windows build
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: write   # the pre-release with the build
 
 concurrency:
   group: windows-build-${{ github.ref }}
@@ -66,8 +70,16 @@ jobs:
           GOW3_MIMALLOC: ${{ matrix.mimalloc }}
         run: |
           git config --global --add safe.directory "$(pwd)"
-          if ! bash gow3_pc/build.sh; then
-            tail -200 gow3_pc/out/gpu-build.log || true
+          status=0
+          bash -x gow3_pc/build.sh || status=$?
+          if [[ $status -ne 0 ]]; then
+            echo "::group::build.sh failed with $status: the end of the ninja log"
+            tail -60 gow3_pc/out/gpu-build.log || true
+            echo "::endgroup::"
+            echo "--- memory"; cat /proc/meminfo | head -5 || true
+            echo "--- what was built"; ls -la gow3_pc/out gow3_pc/out/gpu/*.exe || true
+            echo "--- the last targets again, with their output on the console"
+            ninja -C gow3_pc/out/gpu -j1 -v gow3-probe gow3-gpu-capabilities; echo "ninja exit: $?"
             exit 1
           fi
 
@@ -87,16 +99,17 @@ jobs:
           } > artifact/BUILD-INFO.txt
           ls -la "$stage"
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: tlou-runtime-${{ matrix.variant }}
-          path: artifact
-          if-no-files-found: error
-
-      - name: Build log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log-${{ matrix.variant }}
-          path: gow3_pc/out/gpu-build.log
-          if-no-files-found: ignore
+      # A pre-release of this repository rather than an Actions artifact: the account's artifact
+      # storage can be full, release assets are stored apart from it.
+      - name: Publish as a pre-release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          $tag = "ci-${{ github.run_number }}-${{ matrix.variant }}"
+          $zip = "tlou-runtime-${{ matrix.variant }}-$sha.zip"
+          Compress-Archive -Path artifact/* -DestinationPath $zip
+          gh release create $tag $zip --repo "${{ github.repository }}" --target "${{ github.sha }}" --prerelease `
+            --title "CI ${{ github.run_number }} ${{ matrix.variant }} ($sha)" `
+            --notes "Variant ${{ matrix.variant }}: arch '${{ matrix.arch }}', mimalloc ${{ matrix.mimalloc }}, LTO on. Copy the gow3_pc folder of the zip over the same folder of a TLOU-Remastered-windows release."
