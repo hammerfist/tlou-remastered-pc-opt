@@ -13,9 +13,8 @@ settings, `gow3_*` files).
 
 Build: `./build.sh` from an MSYS2 CLANG64 shell (packages: [packaging/windows/README.md](packaging/windows/README.md)).
 Build options (environment of `build.sh`): `GOW3_ARCH=x86-64-v3` builds for AVX2-class CPUs only
-(Haswell, Ryzen and newer); `GOW3_MIMALLOC=ON` (Windows, package `mingw-w64-clang-x86_64-mimalloc`)
-sends the executable's C++ allocations to mimalloc; `GOW3_LTO=ON` keeps link-time optimization
-without a PGO profile. `.github/workflows/windows-build.yml` builds both variants.
+(Haswell, Ryzen and newer); `GOW3_LTO=ON` keeps link-time optimization without a PGO profile.
+`.github/workflows/windows-build.yml` builds the generic runtime and an instrumented PGO build.
 The result is `out/gow3-probe.exe`; `tools/probe_tlou.py` starts it with a prepared game.
 
 Useful settings (environment, for diagnostics; `tools/probe_tlou.py` sets the usual ones):

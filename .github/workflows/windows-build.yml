@@ -1,12 +1,13 @@
 # Windows build of the runtime (gow3_pc/out/gow3-probe.exe) with MSYS2 CLANG64, for testing the
 # CPU-side optimizations. All variants target plain x86-64 (any CPU the README lists, no AVX):
-#   generic           Windows heap
-#   generic-mimalloc  mimalloc for C++ new/delete
-#   pgo-generate      instrumented build: run it in the heavy areas, it writes pgo\tlou-*.profraw
-#                     next to gow3-probe.exe. Slower than the others; for recording only.
-# generic and generic-mimalloc use profile-guided optimization when recordings are committed in
-# gow3_pc/pgo-input (*.profraw, or a merged tlou.profdata): they are merged into
-# gow3_pc/pgo/tlou.profdata (git-ignored) before the build. LTO is on for both either way.
+#   generic       the runtime to play with
+#   pgo-generate  instrumented build: run it in the heavy areas, it writes pgo\tlou-*.profraw
+#                 next to gow3-probe.exe. Slower than generic; for recording only.
+# generic uses profile-guided optimization when recordings are committed in gow3_pc/pgo-input
+# (*.profraw, or a merged tlou.profdata): they are merged into gow3_pc/pgo/tlou.profdata
+# (git-ignored) before the build. LTO is on either way.
+# (No mimalloc: overriding new/delete in the executable while libc++ is a DLL mixes heaps, and
+# the game did not start.)
 # Each build is published as a pre-release (ci-<run>-<variant>) whose zip holds a gow3_pc/out
 # folder (runtime and the CLANG64 DLLs it loads) to copy over an existing release's gow3_pc/out;
 # it carries none of the release's other files.
@@ -34,15 +35,9 @@ jobs:
         include:
           - variant: generic
             arch: ""
-            mimalloc: "OFF"
-            pgo: auto
-          - variant: generic-mimalloc
-            arch: ""
-            mimalloc: "ON"
             pgo: auto
           - variant: pgo-generate
             arch: ""
-            mimalloc: "OFF"
             pgo: generate
     defaults:
       run:
@@ -69,12 +64,11 @@ jobs:
             toolchain:p cmake:p ninja:p pkgconf:p python:p
             vulkan-headers:p vulkan-loader:p vulkan-memory-allocator:p glslang:p
             sdl3:p fmt:p boost:p robin-map:p xxhash:p ffmpeg:p zydis:p
-            spirv-tools:p spirv-headers:p spirv-cross:p mimalloc:p
+            spirv-tools:p spirv-headers:p spirv-cross:p
 
       - name: Build the runtime
         env:
           GOW3_ARCH: ${{ matrix.arch }}
-          GOW3_MIMALLOC: ${{ matrix.mimalloc }}
         run: |
           git config --global --add safe.directory "$(pwd)"
           if [[ "${{ matrix.pgo }}" == generate ]]; then
@@ -121,7 +115,7 @@ jobs:
             cp "$dll" "$stage/"
           done
           {
-            echo "Variant: ${{ matrix.variant }} (arch '${{ matrix.arch }}', mimalloc ${{ matrix.mimalloc }}, $(cat pgo-mode.txt))"
+            echo "Variant: ${{ matrix.variant }} (arch '${{ matrix.arch }}', $(cat pgo-mode.txt))"
             echo "Commit: $GITHUB_SHA"
             echo "Copy this gow3_pc folder over the same folder of a TLOU-Remastered-windows release."
           } > artifact/BUILD-INFO.txt
@@ -141,4 +135,4 @@ jobs:
           Compress-Archive -Path artifact/* -DestinationPath $zip
           gh release create $tag $zip --repo "${{ github.repository }}" --target "${{ github.sha }}" --prerelease `
             --title "CI ${{ github.run_number }} ${{ matrix.variant }} ($sha)" `
-            --notes "Variant ${{ matrix.variant }}: arch '${{ matrix.arch }}', mimalloc ${{ matrix.mimalloc }}, $mode. Copy the gow3_pc folder of the zip over the same folder of a TLOU-Remastered-windows release."
+            --notes "Variant ${{ matrix.variant }}: arch '${{ matrix.arch }}', $mode. Copy the gow3_pc folder of the zip over the same folder of a TLOU-Remastered-windows release."
