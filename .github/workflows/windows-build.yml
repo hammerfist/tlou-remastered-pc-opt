@@ -70,6 +70,11 @@ jobs:
           GOW3_MIMALLOC: ${{ matrix.mimalloc }}
         run: |
           git config --global --add safe.directory "$(pwd)"
+          # The runner also has an MSYS2 of its own in C:\msys64, which msys2-env.sh would put first
+          # on PATH: its tools then start against this installation's msys-2.0.dll and die with
+          # status 127 and no message (cp after the link). Point it at this installation.
+          export MSYS2_ROOT="$(cygpath -u "$(cygpath -w /)")"
+          echo "MSYS2_ROOT=$MSYS2_ROOT"
           status=0
           bash -x gow3_pc/build.sh || status=$?
           if [[ $status -ne 0 ]]; then
