@@ -2344,16 +2344,23 @@ void Rasterizer::MaybeSubmitEarly() {
     // every second frame after the game's end of submission). The default since then, except on
     // AMD (where the timed parts were slower): main menu 56.7 -> 58.3 FPS, university 34.3 ->
     // 35.2, Pittsburgh 40.3 -> 41.5, the suburbs walk unchanged.
+    // gow3 6 Dec 2026 (this fork): off by default again. Those gains are on a GPU-bound card; on
+    // a CPU-bound laptop (RTX 3050 Ti, the draw recording thread ~89% busy) the extra
+    // submissions (1,000-2,000 per 5 s) cost the draw recording thread more than the GPU gained:
+    // 0.6.5 with it off came within 1-3 FPS of 0.6.0, with it on clearly below.
+    // GOW3_EARLY_SUBMIT=idle: upstream's default.
     enum class EarlyMode { Off, Timed, Idle };
     static const EarlyMode mode = [this] {
         const char* env = std::getenv("GOW3_EARLY_SUBMIT");
         const bool amd = instance.GetVendorID() == 0x1002;
-        if ((env && std::strcmp(env, "idle") == 0) || (!env && !amd)) {
+        if (env && std::strcmp(env, "idle") == 0) {
             std::printf("Early submit: what is recorded goes to the GPU when it has run out of "
                         "work (at least 48 draws and 1 ms apart; GOW3_EARLY_SUBMIT=0 off)\n");
             return EarlyMode::Idle;
         }
         if (!env || (env[0] != '1' && std::strcmp(env, "force") != 0)) {
+            std::printf("Early submit: off (GOW3_EARLY_SUBMIT=idle: when the GPU runs out of "
+                        "work, =1: every 1 ms and 48 draws)\n");
             return EarlyMode::Off;
         }
         if (amd && std::strcmp(env, "force") != 0) {
