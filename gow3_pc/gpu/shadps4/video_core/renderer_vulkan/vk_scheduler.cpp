@@ -396,6 +396,71 @@ void Scheduler::WaitHostCopies() {
     }
 }
 
+// gow3 6 Dec 2026: a scalar copy made on the CPU (ExecuteScalarCopyHLE, ~3.7% of the draw
+// recording thread in a steady profile of a heavy area) waited for every guest memory copy
+// queued before it, most of them on the Vulkan recording thread. Only those reading the bytes
+// it overwrites matter: the others read memory it leaves alone, and the guest learns the GPU is
+// past the copy only through a later label, which waits for everything (WaitHostCopies). The
+// recording thread runs its copies in order, so waiting for the newest overlapping one covers
+// the older ones. The copy threads' tasks carry no ranges: waited for as before.
+void Scheduler::WaitHostCopiesFor(u64 address, u64 size) {
+    static const bool ranged = [] {
+        const char* env = std::getenv("GOW3_RANGED_COPY_WAITS");
+        const bool on = env && env[0] == '1';
+        if (on) {
+            std::printf("Scalar copies on the CPU: wait only for the copies they overwrite "
+                        "(GOW3_RANGED_COPY_WAITS=1)\n");
+        }
+        return on;
+    }();
+    if (!ranged) {
+        WaitHostCopies();
+        return;
+    }
+    guest_write_epoch.fetch_add(1, std::memory_order_relaxed);
+    const u64 done = host_copies_done.load(std::memory_order_acquire);
+    u64 need = 0;
+    if (done < host_copies_issued) {
+        if (host_copies_issued - done > host_copy_ranges.size()) {
+            need = host_copies_issued; // older entries overwritten: wait for all
+        } else {
+            for (u64 seq = host_copies_issued; seq > done; --seq) {
+                const auto& range = host_copy_ranges[seq % host_copy_ranges.size()];
+                const bool overlaps = range.seq != seq || range.size == ~u64{0} ||
+                                      (range.source < address + size &&
+                                       address < range.source + range.size);
+                if (overlaps) {
+                    need = seq;
+                    break;
+                }
+            }
+        }
+    }
+    static u64 skipped = 0, waited = 0;
+    static auto last = std::chrono::steady_clock::now();
+    ++(need ? waited : skipped);
+    if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::seconds{5}) {
+        last = now;
+        std::printf("Scalar copy waits (5 s): %llu for overlapping copies, %llu not needed\n",
+                    static_cast<unsigned long long>(waited), static_cast<unsigned long long>(skipped));
+        std::fflush(stdout);
+        waited = skipped = 0;
+    }
+    if (need && host_copies_done.load(std::memory_order_acquire) < need) {
+        Gow3Stats::WaitTimer timer{Gow3Stats::host_copies_wait_ns};
+        Gow3Stats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
+        KickRecording(true);
+        while (host_copies_done.load(std::memory_order_acquire) < need) {
+            std::this_thread::yield();
+        }
+    }
+    if (Gow3Copy::Idle()) {
+        return;
+    }
+    Gow3Stats::WaitTimer timer{Gow3Stats::copy_threads_wait_ns};
+    Gow3Copy::WaitAsync();
+}
+
 void Scheduler::KickRecording(bool force) {
     if (!recording_threaded) {
         return;

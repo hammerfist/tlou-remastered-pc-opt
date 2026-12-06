@@ -839,6 +839,12 @@ public:
     /// submission that reads them. Waits for all.
     void WaitHostCopies();
 
+    /// gow3 6 Dec 2026 (GOW3_RANGED_COPY_WAITS=1): before a write into guest memory the guest
+    /// does not observe as a GPU completion (a scalar copy made on the CPU): waits only for the
+    /// recording thread's copies that read [address, address + size), then the copy threads as
+    /// WaitHostCopies does. Otherwise (or with the switch off) WaitHostCopies.
+    void WaitHostCopiesFor(u64 address, u64 size);
+
     /// gow3: advances before every guest-visible GPU write (WaitHostCopies, deferred signals):
     /// guest memory may change once the guest has seen one.
     u64 GuestWriteEpoch() const {
@@ -846,11 +852,13 @@ public:
     }
 
     /// Runs `copy` on the recording thread in order with the commands (the thread spins for
-    /// work anyway, so small copies cost no wakeup); WaitHostCopies() covers it.
+    /// work anyway, so small copies cost no wakeup); WaitHostCopies() covers it. `source` and
+    /// `size`: the guest memory it reads (WaitHostCopiesFor); unknown by default.
     template <typename Func>
-    void RecordHostCopy(Func&& copy) {
-        Record([copy = std::forward<Func>(copy), this,
-                seq = ++host_copies_issued](vk::CommandBuffer) {
+    void RecordHostCopy(Func&& copy, u64 source = 0, u64 size = ~u64{0}) {
+        const u64 seq = ++host_copies_issued;
+        host_copy_ranges[seq % host_copy_ranges.size()] = {seq, source, size};
+        Record([copy = std::forward<Func>(copy), this, seq](vk::CommandBuffer) {
             copy();
             host_copies_done.store(seq, std::memory_order_release);
         });
@@ -1012,6 +1020,14 @@ private:
     bool checkpoint_callers = false; ///< GOW3_GPU_CHECKPOINTS=2: marks CommandBuffer() callers
     u64 host_copies_issued = 0;
     std::atomic<u64> host_copies_done{0};
+    /// gow3: the guest range each recent RecordHostCopy reads, by sequence number (the
+    /// recording thread's issuing thread only, like host_copies_issued).
+    struct HostCopyRange {
+        u64 seq;
+        u64 source;
+        u64 size;
+    };
+    std::array<HostCopyRange, 4096> host_copy_ranges{};
     std::atomic<u64> guest_write_epoch{0};
     std::atomic<u64> deferred_signals_issued{0}; ///< by the thread recording (A or B)
     std::shared_ptr<std::atomic<u64>> deferred_signals_done =
