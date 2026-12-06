@@ -2048,6 +2048,18 @@ struct StageBPhases {
             }
         }
     }
+    // gow3 6 Dec 2026 (renderer rewrite, phase 0): buffer bindings by kind, to size what reading
+    // read-only buffers through device addresses would remove. Small/Medium/Large: read-only raw
+    // buffers up to 4 KiB, 64 KiB, larger; Texel: read-only formatted ones; Static: read-only ones
+    // the arena kept (no copy). Textures: texture binds made on this thread (not the helper's).
+    enum Bind : u32 { BRing, BFlat, BSpecial, BNull, BSmall, BMedium, BLarge, BTexel, BWritten, BCount };
+    std::array<std::atomic<u64>, BCount> bind_cycles{}, bind_counts{}, bind_bytes{};
+    std::atomic<u64> bind_static{0}, texture_cycles{0}, texture_counts{0};
+    void AddBind(u32 kind, u64 bytes, u64 spent) {
+        bind_cycles[kind].fetch_add(spent, std::memory_order_relaxed);
+        bind_counts[kind].fetch_add(1, std::memory_order_relaxed);
+        bind_bytes[kind].fetch_add(bytes, std::memory_order_relaxed);
+    }
 };
 StageBPhases g_phases;
 bool StageBPhasesOn() {
@@ -2065,6 +2077,27 @@ struct PhaseTimer {
         if (start) {
             g_phases.cycles[phase].fetch_add(__rdtsc() - start, std::memory_order_relaxed);
             g_phases.counts[phase].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+};
+/// One buffer binding of BindBuffers (GOW3_STAGEB_PHASES=1): its kind and bytes, set by the
+/// branch that binds it, and the cycles from the start of the loop iteration.
+struct BindNote {
+    u64 start = StageBPhasesOn() ? __rdtsc() : 0;
+    u32 kind = StageBPhases::BSpecial;
+    u64 bytes = 0;
+    ~BindNote() {
+        if (start) {
+            g_phases.AddBind(kind, bytes, __rdtsc() - start);
+        }
+    }
+};
+struct TextureTimer {
+    u64 start = StageBPhasesOn() ? __rdtsc() : 0;
+    ~TextureTimer() {
+        if (start) {
+            g_phases.texture_cycles.fetch_add(__rdtsc() - start, std::memory_order_relaxed);
+            g_phases.texture_counts.fetch_add(1, std::memory_order_relaxed);
         }
     }
 };
@@ -2286,6 +2319,24 @@ void Rasterizer::PrintPipeStats() {
             const double us = n ? c / double(n) / (cycles / seconds / 1e6) : 0.0;
             std::printf(" %s %.1f%% %.0f/s %.2fus;", names[i], 100.0 * c / cycles, n / seconds, us);
         }
+        static constexpr const char* bind_names[] = {
+            "constant ring", "flat user data", "other special", "null", "read-only <=4K",
+            "read-only <=64K", "read-only >64K", "read-only texel", "written"};
+        std::printf("\n  buffer bindings by kind (%% of time, count/s, us each, KiB/s):");
+        for (u32 i = 0; i < StageBPhases::BCount; ++i) {
+            const u64 c = g_phases.bind_cycles[i].exchange(0, std::memory_order_relaxed);
+            const u64 n = g_phases.bind_counts[i].exchange(0, std::memory_order_relaxed);
+            const u64 b = g_phases.bind_bytes[i].exchange(0, std::memory_order_relaxed);
+            const double us = n ? c / double(n) / (cycles / seconds / 1e6) : 0.0;
+            std::printf(" %s %.1f%% %.0f/s %.2fus %.0f;", bind_names[i], 100.0 * c / cycles,
+                        n / seconds, us, b / 1024.0 / seconds);
+        }
+        const u64 kept = g_phases.bind_static.exchange(0, std::memory_order_relaxed);
+        const u64 tc = g_phases.texture_cycles.exchange(0, std::memory_order_relaxed);
+        const u64 tn = g_phases.texture_counts.exchange(0, std::memory_order_relaxed);
+        std::printf("\n  read-only binds kept by the arena (no copy): %.0f/s; texture binds on this "
+                    "thread: %.1f%% %.0f stages/s",
+                    kept / seconds, 100.0 * tc / cycles, tn / seconds);
         std::printf("\n  stage B tasks (exe offset, %% of time, count/s):");
         for (u32 i = 0; i < StageBPhases::TaskSlots; ++i) {
             const u64 fn = g_phases.task_fn[i].load(std::memory_order_relaxed);
@@ -5107,7 +5158,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
                 PhaseTimer buffer_timer{StageBPhases::BufferBind};
                 BindBuffers(*stage, prepared, binding, push_data, set_write_index);
             }
-            BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
+            {
+                TextureTimer texture_timer;
+                BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
+            }
             uses_dma |= stage->uses_dma;
             if (stage->uses_dma) {
                 dma_stage = stage;
@@ -5174,6 +5228,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         for (u32 i = task.completed; i < task.count; ++i) {
             auto& stage = task.stages[i];
             u32 write_index = stage.write_index;
+            TextureTimer texture_timer;
             BindTextures(*stage.info, stage.prepared, stage.binding, write_index, needs_barrier);
         }
     }
@@ -5952,6 +6007,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
     ClothTrace(stage.pgm_hash, ~0u, 0, 0, false, compute_stage);
     for (u32 buffer_index = 0; buffer_index < stage.buffers.size(); ++buffer_index) {
         const auto& desc = stage.buffers[buffer_index];
+        BindNote note;
         const RingBinding* ring = num_ring_stages ? FindRingBinding(stage, buffer_index) : nullptr;
         if (!desc.IsSpecial() && !desc.is_written &&
             (stage.pgm_hash == 0x1c957b01 || stage.pgm_hash == 0x809864d3)) {
@@ -6044,6 +6100,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 push_data.AddOffset(binding.buffer, 0);
             }
             buffer_infos.emplace_back(constant_ring->Handle(), ring->offset, ring->size);
+            note.kind = StageBPhases::BRing;
+            note.bytes = ring->size;
         } else if (desc.IsSpecial()) {
             if (desc.buffer_type == Shader::BufferType::GdsBuffer) {
                 const auto* gds_buf = buffer_cache.GetGdsBuffer();
@@ -6062,6 +6120,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     NoteLateFlatCopy(vk_buffer, offset, stage, ubo_size, 0);
                 }
                 buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
+                note.kind = StageBPhases::BFlat;
+                note.bytes = ubo_size;
             } else if (desc.buffer_type == Shader::BufferType::ClipPlanes) {
                 // Permutations compiled without enabled planes never read the buffer, so the
                 // declared binding is satisfied with a null descriptor instead of a copy.
@@ -6178,6 +6238,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                     }
                 }
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
+                note.kind = StageBPhases::BNull;
             } else {
                 // Bound here, so mapped_size is this same clamp (the lookup runs once per binding).
                 const u64 size = mapped_size;
@@ -6238,8 +6299,17 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                             vsharp.num_records != 0 && !vsharp.swizzle_enable
                         ? u64(vsharp.num_records - 1) * vsharp.stride + desc.access_extent
                         : 0;
+                note.bytes = size;
+                note.kind = desc.is_written     ? StageBPhases::BWritten
+                            : desc.is_formatted ? StageBPhases::BTexel
+                            : size <= 4_KB      ? StageBPhases::BSmall
+                            : size <= 64_KB     ? StageBPhases::BMedium
+                                                : StageBPhases::BLarge;
                 const auto [buffer, offset] = buffer_cache.ObtainBuffer(
                     vsharp.base_address, size, desc.is_written, desc.is_formatted);
+                if (note.start && VideoCore::g_obtained_static && !desc.is_written) {
+                    g_phases.bind_static.fetch_add(1, std::memory_order_relaxed);
+                }
                 // gow3 26 Oct 2026 diagnostics (GOW3_BONE_TRACE=1): The Last of Us's skinning
                 // (cs 45df1f62) bone bindings, checked after the GPU has run them, and the
                 // physics shader's (106beafd) writes of joint slots.
