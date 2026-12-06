@@ -344,6 +344,13 @@ public:
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
 
+    /// gow3 6 Dec 2026: SubmitPendingArenaBinds would bind (or unbind) memory now; such a
+    /// submission is made by its caller, after those queued on the recording thread
+    /// (Scheduler::SetAsyncSubmitCheck).
+    [[nodiscard]] bool HasPendingArenaBinds() const noexcept {
+        return !pending_binds.empty();
+    }
+
     /// gow3 20 Oct 2026 (GitHub #95): gives back the arena memory of 1 MiB windows the game has
     /// not used for a while, once the arenas hold more than their limit; called per submission
     /// (does its work every 2 s).

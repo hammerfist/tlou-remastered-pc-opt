@@ -723,6 +723,13 @@ public:
         this->on_submit = std::move(on_submit);
     }
 
+    /// gow3 6 Dec 2026 (GOW3_ASYNC_SUBMIT=1): whether a submission may be left to the recording
+    /// thread now; the owner says no while its submit callback would touch a GPU queue itself
+    /// (sparse binds), which must not overtake submissions still queued on that thread.
+    void SetAsyncSubmitCheck(std::function<bool()> check) {
+        async_submit_check = std::move(check);
+    }
+
     /// Returns the current render state.
     const RenderState& GetRenderState() const {
         return render_state;
@@ -964,6 +971,10 @@ private:
 
     void SubmitExecution(SubmitInfo& info);
 
+    /// GOW3_ASYNC_SUBMIT=1: queues the submission for the recording thread; false (nothing done)
+    /// when this one has to be made by the caller.
+    bool SubmitAsync(SubmitInfo& info);
+
     void PriorityPendingOpsThread(std::stop_token stoken);
 
 private:
@@ -972,6 +983,7 @@ private:
     CommandPool command_pool;
     DynamicState dynamic_state;
     SubmitFunc on_submit{};
+    std::function<bool()> async_submit_check{};
     vk::CommandBuffer current_cmdbuf;
     std::condition_variable_any event_cv;
     struct PendingOp {

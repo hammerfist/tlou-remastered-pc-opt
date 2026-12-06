@@ -179,6 +179,7 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         runtime.FlushBarriers();
         buffer_cache.SubmitPendingArenaBinds(info);
     });
+    scheduler.SetAsyncSubmitCheck([this] { return !buffer_cache.HasPendingArenaBinds(); });
 }
 
 Rasterizer::~Rasterizer() {
