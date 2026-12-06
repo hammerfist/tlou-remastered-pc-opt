@@ -877,35 +877,6 @@ void SignalEop(const PM4CmdEventWriteEop& eop) {
 
 // gow3: end-of-pipe/-shader events run in order with the draws (Rasterizer::RunInOrder: on
 // the draw recording thread when the draw pipeline is in use).
-// gow3 5 Dec 2026: GOW3_RAYCAST_FLUSH=lazy for end-of-pipe events and compute releases alike
-// (each submission costs the draw recording thread a wait for the Vulkan recording thread and the
-// driver's submit; readbacks that the guest then waits for are sent by Process's idle loop,
-// HasUnsubmittedReadback).
-static bool LazyRaycastFlush() {
-    static const bool lazy = [] {
-        const char* env = std::getenv("GOW3_RAYCAST_FLUSH");
-        const bool on = env && std::string_view{env} == "lazy";
-        if (on) {
-            std::printf("Ray-cast readbacks: submitted lazily (GOW3_RAYCAST_FLUSH=lazy)\n");
-        }
-        return on;
-    }();
-    return lazy;
-}
-
-// GOW3_RAYCAST_FLUSH=lazy: an unmet WAIT_REG_MEM may wait for a fence that is written once a
-// readback lands, and that readback may still be in the command buffer being recorded. Process's
-// idle loop sends it when this thread has nothing to do, but a queue blocked in a wait loop keeps
-// it busy: the game froze at its main menu (6 Dec 2026, the graphics queue waiting on a label for
-// 20 s). Called from the wait loops before they yield; only once the draw recording thread is
-// idle, as there (the readbacks are its own while it runs).
-static void FlushLazyReadback(Vulkan::Rasterizer* rasterizer) {
-    if (LazyRaycastFlush() && rasterizer && rasterizer->DrawPipeIdle() &&
-        rasterizer->GetBufferCache().HasUnsubmittedReadback()) {
-        rasterizer->Flush();
-    }
-}
-
 void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
     // GOW3_TEST_CP_STALL=<ms>:<seconds> (tests): every <seconds> one end-of-pipe event waits <ms>
     // first, like a shader compile on this thread (the FrameBegin m_gfxEopTick crash reports
@@ -1050,7 +1021,11 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
             // Radeon iGPU the GPU idles ~0.4 ms at every submission boundary. When the guest
             // blocks on the fence before submitting more, the idle loop in Process flushes them
             // at once (HasUnsubmittedReadback); otherwise they go with the next submission.
-            if (results_pending && !LazyRaycastFlush()) {
+            static const bool lazy_flush = [] {
+                const char* env = std::getenv("GOW3_RAYCAST_FLUSH");
+                return env && std::string_view{env} == "lazy";
+            }();
+            if (results_pending && !lazy_flush) {
                 rasterizer.Flush();
             }
             return;
@@ -1129,10 +1104,8 @@ void RunComputeReleaseMem(Vulkan::Rasterizer& rasterizer, const u8* data) {
         if (cache.DeferUntilLastReadback(std::move(deferred_signal), label,
                                          qword ? release.packet.DataQWord() : release.packet.DataDWord(),
                                          qword ? 8 : 4)) {
-            // The GPU starts on them now (RunEventWriteEop); GOW3_RAYCAST_FLUSH=lazy leaves them
-            // in the command buffer here too.
-            if (results_pending && !LazyRaycastFlush()) {
-                rasterizer.Flush();
+            if (results_pending) {
+                rasterizer.Flush(); // the GPU starts on them now (RunEventWriteEop)
             }
             return;
         }
@@ -2562,7 +2535,6 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                         continue;
                     }
-                    FlushLazyReadback(rasterizer);
                     YIELD_GFX();
                 }
                 g_gfx_wait.store(nullptr, std::memory_order_release);
@@ -3104,7 +3076,6 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                             NoteComputeWaitDrain(*wait_reg_mem, wait_reg_mem->Test(regs.reg_array));
                             continue;
                         }
-                        FlushLazyReadback(rasterizer);
                         YIELD_ASC(vqid);
                     }
                 }
@@ -3112,7 +3083,6 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             }
             if (!LandDeferredFenceFor(*wait_reg_mem, regs)) {
                 while (!wait_reg_mem->Test(regs.reg_array)) {
-                    FlushLazyReadback(rasterizer);
                     YIELD_ASC(vqid);
                 }
             }
