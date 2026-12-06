@@ -69,12 +69,16 @@ static _Alignas(16) int32_t selected;
  *   on top for SETTLE_FRAMES updates, LOAD GAME is dispatched again (as the game's own save
  *   callback 0x309900 does) and the dialog it opens is answered with the chosen save at once. */
 enum { CLOSED, ASKED, OPEN, SETTLING, ASKING, CONFIRMED };
-/* Saving over a save: the game's Yes/No page on top of ours (ASKING; No closes it, back to OPEN);
- * its Yes (CONFIRMED): the update closes that page with back(), then the row is chosen as above. */
+/* Saving over a save, or deleting one (Triangle): the game's Yes/No page on top of ours (ASKING;
+ * No closes it, back to OPEN); its Yes (CONFIRMED): the update closes that page with back(), then
+ * the row is chosen as above, or the save deleted and the list shown again (the button pressed
+ * again: the game searches its saves anew). */
 typedef ABI void (*ConfirmOpen)(void *menu, uint32_t title, uint32_t yes_label, uint32_t yes_button,
                                 uint32_t no_label, uint32_t no_button, uint32_t extra);
 static ConfirmOpen confirm_open;
 static int asked_row, confirm_closing, asked_seen, asked_frames;
+enum { ASK_OVERWRITE, ASK_DELETE };
+static int ask_kind;
 enum { ASK_FRAMES = 30 };
 enum { SETTLE_FRAMES = 15 };
 /* The button the dialog came from (Load Game, Save Game, ...): pressed again after a choice. */
@@ -89,15 +93,33 @@ static void *_Atomic open_menu;
  * disabled until you manually save. Start ... without saving?". The page shows it in its footer
  * as the game's Square prompt (the page flag the cinematics' SUBTITLES prompt uses, its text from
  * the text hook), and Square on the page (the pad as the game read it) chooses it. */
-#define BUTTON_NEW_GAME_DIFFICULTY 0xd8e3038bu
+/* The difficulty buttons (menu.bin: the New Game and Chapters lists of five, easiest first; 28
+ * Nov 2026: only Normal's was here, so the others had no "continue without saving"). */
+static const uint32_t difficulty_buttons[] = {0x0c9b4ab6u, 0xd8e3038bu, 0xfa2c9871u, 0xa25cebacu, 0xc8d44e0bu};
+static int is_difficulty_button(uint32_t hash) {
+    for (size_t i = 0; i < sizeof(difficulty_buttons) / sizeof(difficulty_buttons[0]); ++i)
+        if (difficulty_buttons[i] == hash) return 1;
+    return 0;
+}
 #define PAD_SQUARE 0x8000u
+#define PAD_TRIANGLE 0x1000u
 enum { PAGE_OBJECT_FLAGS = 0xa8 };
 #define PAGE_FLAG_SQUARE_PROMPT 0x10000000u
 static atomic_int no_save;
 static uint32_t previous_buttons;
-/* The footer's Triangle prompt off (read by the footer's stub): set while our page is on top. */
-static int hide_commentary;
-const int *runtime_menu_saves_commentary_flag(void) { return &hide_commentary; }
+/* The footer's prompts while our page is on top (read by the footer's stubs, menu_pc_hook.h):
+ * Triangle (DELETE) while the shown row is a save, else skipped; Square only with no_save. */
+static int commentary_mode, square_hidden;
+static atomic_int square_hooked;
+const int *runtime_menu_saves_commentary_flag(void) { return &commentary_mode; }
+const int *runtime_menu_saves_square_flag(void) { return &square_hidden; }
+void runtime_menu_saves_set_square_hooked(void) { atomic_store(&square_hooked, 1); }
+/* A save can be deleted from the shown row: a save's row (not the new save row) of a save or
+ * load list. */
+static int deletable(int row) {
+    const int type = atomic_load(&list_type);
+    return (type == 1 || type == 2) && row >= atomic_load(&new_first) && row < atomic_load(&row_count);
+}
 
 /* The page object on top of the menu's page stack, read on the menu's update. */
 static unsigned char *top_page_object(const unsigned char *menu) {
@@ -178,19 +200,29 @@ ABI void runtime_menu_saves_update(void *menu, uint32_t unused) {
     }
     if (menu != atomic_load(&open_menu)) return;
     const int on_top = top_page(menu) == GOW3_MENU_SAVES_PAGE;
-    __atomic_store_n(&hide_commentary, st == OPEN && on_top && atomic_load(&no_save), __ATOMIC_RELAXED);
+    const int ours = st == OPEN && on_top;
+    __atomic_store_n(&commentary_mode,
+                     !ours ? GOW3_MENU_PROMPT_GAME : deletable(selected) ? GOW3_MENU_PROMPT_SHOW : GOW3_MENU_PROMPT_SKIP,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&square_hidden, ours && !atomic_load(&no_save), __ATOMIC_RELAXED);
     if (st == ASKING) {
         /* The question opens on the menu's next updates; ours on top again once it was seen
          * (or if it never came): No closed it. */
         if (top_page(menu) == GOW3_MENU_CONFIRM_PAGE) asked_seen = 1;
         else if (on_top && (asked_seen || ++asked_frames > ASK_FRAMES)) {
-            puts("Menu: save list, not overwritten");
+            puts(ask_kind == ASK_DELETE ? "Menu: save list, not deleted" : "Menu: save list, not overwritten");
             atomic_store(&state, OPEN);
         }
         return;
     }
     if (st == CONFIRMED) {
-        if (on_top) {
+        if (on_top && ask_kind == ASK_DELETE) {
+            /* Deleted: the button again shows the list without it (nothing deleted: as it was). */
+            const int deleted = !runtime_save_page_delete(asked_row);
+            printf("Menu: save list row %d %s\n", asked_row, deleted ? "deleted" : "not deleted (mounted or missing)");
+            if (deleted) choose(menu, GOW3_MENU_SAVES_REFRESH);
+            else atomic_store(&state, OPEN);
+        } else if (on_top) {
             printf("Menu: save list row %d, overwrite confirmed\n", asked_row);
             choose(menu, asked_row);
         } else if (top_page(menu) == GOW3_MENU_CONFIRM_PAGE && !confirm_closing && page_back) {
@@ -214,12 +246,27 @@ ABI void runtime_menu_saves_update(void *menu, uint32_t unused) {
              * page is the same for the others). */
             unsigned char *page = top_page_object(menu);
             const uint32_t flags = gow3_menu_u32(page + PAGE_OBJECT_FLAGS);
-            const uint32_t want = atomic_load(&no_save) ? flags | PAGE_FLAG_SQUARE_PROMPT : flags & ~PAGE_FLAG_SQUARE_PROMPT;
+            const int prompts = atomic_load(&no_save) || (atomic_load(&square_hooked) && deletable(selected));
+            const uint32_t want = prompts ? flags | PAGE_FLAG_SQUARE_PROMPT : flags & ~PAGE_FLAG_SQUARE_PROMPT;
             if (want != flags) memcpy(page + PAGE_OBJECT_FLAGS, &want, 4);
         }
         const uint32_t buttons = runtime_pad_buttons();
         const int square = (buttons & PAD_SQUARE) && !(previous_buttons & PAD_SQUARE);
+        const int triangle = (buttons & PAD_TRIANGLE) && !(previous_buttons & PAD_TRIANGLE);
         previous_buttons = buttons;
+        if (shown && triangle && deletable(selected) && confirm_open) {
+            /* Delete: the game's Yes/No page asks first. */
+            ask_kind = ASK_DELETE;
+            asked_row = selected;
+            asked_seen = 0;
+            asked_frames = 0;
+            atomic_store(&state, ASKING);
+            gow3gpu_preview_show(-1);
+            confirm_open(menu, GOW3_MENU_SAVES_DELETE_TEXT, GOW3_MENU_TEXT_YES, GOW3_MENU_SAVES_DELETE_YES,
+                         GOW3_MENU_TEXT_NO, GOW3_MENU_CONFIRM_NO, 0);
+            printf("Menu: save list row %d, delete? (the game's Yes/No page)\n", asked_row);
+            return;
+        }
         if (shown && square && atomic_load(&no_save)) {
             atomic_store(&pressed, GOW3_MENU_SAVES_NO_SAVE);
             settle = 0;
@@ -328,13 +375,14 @@ int runtime_menu_saves_open(int type, int count, int has_new, const char *const 
     }
     gow3gpu_preview_begin(shown, count);
     atomic_store(&origin_button, atomic_load(&last_button));
-    atomic_store(&no_save, type == 1 && atomic_load(&origin_button) == BUTTON_NEW_GAME_DIFFICULTY);
+    atomic_store(&no_save, type == 1 && is_difficulty_button(atomic_load(&origin_button)));
     atomic_store(&state, ASKED);
     return 1;
 }
 
 void runtime_menu_saves_note_button(uint32_t hash) {
-    if (hash != GOW3_MENU_SAVES_LIST && hash != GOW3_MENU_SAVES_OVERWRITE_YES && hash != GOW3_MENU_CONFIRM_NO)
+    if (hash != GOW3_MENU_SAVES_LIST && hash != GOW3_MENU_SAVES_OVERWRITE_YES && hash != GOW3_MENU_SAVES_DELETE_YES &&
+        hash != GOW3_MENU_CONFIRM_NO)
         atomic_store(&last_button, hash);
 }
 
@@ -350,9 +398,13 @@ int runtime_menu_saves_no_save_offered(void) {
     return atomic_load(&no_save) && atomic_load(&state) == OPEN;
 }
 
+int runtime_menu_saves_delete_offered(void) {
+    return atomic_load(&state) == OPEN && deletable(selected);
+}
+
 /* Runs inside the dispatcher, in the menu's update: the shown row is chosen and the page closes. */
 int runtime_menu_saves_button(void *menu, uint32_t hash) {
-    if (hash == GOW3_MENU_SAVES_OVERWRITE_YES) {
+    if (hash == GOW3_MENU_SAVES_OVERWRITE_YES || hash == GOW3_MENU_SAVES_DELETE_YES) {
         /* Yes on the overwrite question: the update closes that page, then chooses the row. */
         if (atomic_load(&state) == ASKING) {
             confirm_closing = 0;
@@ -366,6 +418,7 @@ int runtime_menu_saves_button(void *menu, uint32_t hash) {
     const int row = selected < 0 ? 0 : selected >= count ? count - 1 : selected;
     /* Saving over a save (not the new save row): the game's Yes/No page asks first. */
     if (atomic_load(&list_type) == 1 && row >= atomic_load(&new_first) && confirm_open && menu) {
+        ask_kind = ASK_OVERWRITE;
         asked_row = row;
         asked_seen = 0;
         asked_frames = 0;

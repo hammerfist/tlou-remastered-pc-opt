@@ -29,7 +29,7 @@ def unpack(fmt, data, offset):
 SELF_MAGICS = (b'O\x15=\x1d', b'T\x14\xf5\xee')
 
 
-def parse_self(data):
+def parse_self(data, name='this file'):
     if span(data, 0, 4) not in SELF_MAGICS:
         raise ValueError(f"expected PS4 SELF, found {bytes(span(data, 0, 4)).hex(' ')}")
     count, = unpack('<H', data, 24)
@@ -56,7 +56,11 @@ def parse_self(data):
         if not flags & 0x800:
             continue
         if flags & 10:
-            raise ValueError("encrypted/compressed SELF segment is unsupported")
+            # A file copied from a console or a store PKG as it is: the port only reads decrypted
+            # dumps (a fake-signed SELF, or the files of a decrypted/fake PKG).
+            raise ValueError(f"{name} is encrypted (a retail SELF): use a decrypted dump of the "
+                             "game and of its update (a fake PKG or a console dump made with a "
+                             "decrypting dumper)")
         index = (flags >> 20) & 4095
         if index >= len(ph):
             raise ValueError("invalid segment index")
@@ -101,7 +105,7 @@ def nid(name):
 def inspect_libc(path):
     """Prove that this dump's _init_env is exactly RET; never assume it."""
     source = path.read_bytes()
-    elf, header, ph, _, missing = parse_self(source)
+    elf, header, ph, _, missing = parse_self(source, str(path))
     dynamic = next(p for p in ph if p['type'] == 2)
     tags = dict(unpack('<QQ', elf, pos) for pos in
                 range(dynamic['offset'], dynamic['offset'] + dynamic['filesz'], 16))
@@ -132,7 +136,7 @@ def inspect_libc(path):
 
 def prepare(game, out, executable='eboot.bin'):
     source = (game / executable).read_bytes()
-    elf, header, ph, segments, missing = parse_self(source)
+    elf, header, ph, segments, missing = parse_self(source, str(game / executable))
     loads = [p for p in ph if p['type'] in (1, 0x61000010)]
     def mapped(addr, size=8):
         return any(p['vaddr'] <= addr and addr + size <= p['vaddr'] + p['memsz'] for p in loads)

@@ -44,6 +44,8 @@ struct Values {
     std::atomic<float> reactive_max{0.9f};
     std::atomic<int> debug_view{DebugNone};
     std::atomic<bool> show_fps{false};
+    std::atomic<int> fire_shadows{0};
+    std::atomic<int> volumetric_flashlight_level{-1};
     /// Performance overlay (gow3_perf_stats.h): items shown, font size and background opacity
     /// in percent, corner (0 top left, 1 top right, 2 bottom left, 3 bottom right), layout
     /// (0 one line, 1 one item per line). menu_tab: the menu's last tab.
@@ -65,6 +67,8 @@ struct Values {
     // Graphics (gow3_graphics.h). Live: applied on the next frame.
     std::atomic<int> display_mode{0};
     std::atomic<bool> vsync{true};
+    /// The present mode with VSync on and off (Gow3Graphics::VsyncOnMode, VsyncOffMode).
+    std::atomic<int> vsync_on_mode{0}, vsync_off_mode{0};
     std::atomic<int> fps_limit{60};
     std::atomic<bool> async_shaders{true};
     std::atomic<bool> fsr1{false};
@@ -79,6 +83,10 @@ struct Values {
     /// 25 Nov 2026: anisotropic filtering forced on the game's mipmapped textures (2, 4, 8 or
     /// 16x); 0 keeps the game's own samplers. Live: new samplers from the next frame.
     std::atomic<int> anisotropic_filter{0};
+    /// 26 Nov 2026: the game's post-processing effects switched off (The Last of Us; bits in
+    /// PostEffectNames order, src/runtime_post_effects.h). Live. Motion blur off by default, as
+    /// before (GOW3_NO_MOTION_BLUR); gow3.ini post_effects_off lists the names.
+    std::atomic<unsigned> post_effects_off{1u};
     // Startup: run.py turns them into patches and environment variables; "Apply and restart".
     std::atomic<int> render_resolution{0};
     std::atomic<int> engine_fps{120};
@@ -151,9 +159,13 @@ struct Values {
     /// two SDL gamepad button names ("lefttrigger"/"righttrigger" for the triggers) joined by
     /// '+'; and the keyboard key that opens the menu (SDL key name). Guarded by ControlsMutex().
     std::string menu_pad = "lefttrigger+rightstick", menu_key = "Insert";
-    /// The game's own draw distances in percent (src/runtime_gamesettings.c, not located yet):
-    /// object fade distance, sun and point/spot light shadow distances.
+    /// The game's own draw distances in percent (src/runtime_gamesettings.c): fade_distance is the
+    /// object detail distance (the game's foreground LOD distance scale, 100-400%); the sun and
+    /// point/spot light shadow distances are not located in this game.
     std::atomic<int> fade_distance{100}, sun_shadow_distance{100}, light_shadow_distance{100};
+    /// 29 Nov 2026: texture quality (texture_quality=high|low): 1 = low, the game's texture
+    /// streaming paused (no high mips, ~200 MiB less video memory; src/runtime_gamesettings.c).
+    std::atomic<int> texture_quality{0};
 
     /// Startup settings for the explicit GOW3_RENDER_RES compatibility patch only.
     int startup_preset = NativeAA;
@@ -195,6 +207,14 @@ using KeyValues = std::vector<std::pair<std::string, std::string>>;
 /// The current settings as file lines.
 KeyValues Current();
 void Save();
+
+/// The post_effects_off names, bit 0 first.
+inline constexpr const char* PostEffectNames[] = {"motion_blur", "depth_of_field", "bloom", "lens_flare",
+                                                  "light_shafts", "vignette", "film_grain", "color_grading"};
+inline constexpr int PostEffectCount = 8;
+/// "bloom,vignette" -> mask (unknown names ignored); "none" or empty -> 0.
+unsigned ParsePostEffects(const std::string& value);
+std::string PostEffectsText(unsigned mask);
 
 /// Render resolution divisor of a preset (1.0 native, 1.5 quality, ...).
 float PresetScale(int preset);

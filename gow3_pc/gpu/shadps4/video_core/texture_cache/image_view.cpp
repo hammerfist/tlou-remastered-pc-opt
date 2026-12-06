@@ -25,6 +25,8 @@ vk::ImageViewType ConvertImageViewType(AmdGpu::ImageType type) {
         return vk::ImageViewType::e2DArray;
     case AmdGpu::ImageType::Color3D:
         return vk::ImageViewType::e3D;
+    case AmdGpu::ImageType::Cube: // one cube; ImageView makes several a cube array
+        return vk::ImageViewType::eCube;
     default:
         UNREACHABLE();
     }
@@ -42,6 +44,8 @@ bool IsViewTypeCompatible(AmdGpu::ImageType view_type, AmdGpu::ImageType image_t
         return image_type == AmdGpu::ImageType::Color2D || image_type == AmdGpu::ImageType::Color3D;
     case AmdGpu::ImageType::Color3D:
         return image_type == AmdGpu::ImageType::Color3D;
+    case AmdGpu::ImageType::Cube:
+        return image_type == AmdGpu::ImageType::Color2D;
     default:
         UNREACHABLE();
     }
@@ -66,6 +70,12 @@ ImageViewInfo::ImageViewInfo(const AmdGpu::Image& image, const Shader::ImageReso
     range.extent.levels = image.NumViewLevels(desc.is_array);
     range.extent.layers = image.NumViewLayers(desc.is_array);
     type = image.GetViewType(desc.is_array);
+    // gow3 28 Nov 2026: a cube map only sampled is read through a cube view (Shader::SampledAsCube,
+    // the shader declares a cube), of whole cubes.
+    if (Shader::SampledAsCube(image, desc) && range.extent.layers >= 6) {
+        type = AmdGpu::ImageType::Cube;
+        range.extent.layers -= range.extent.layers % 6;
+    }
     min_lod = static_cast<u32>(image.min_lod);
 
     if (!is_storage) {
@@ -147,10 +157,25 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
         }
     }
 
+    // gow3 28 Nov 2026: a cube view needs a cube-compatible image and whole cubes; otherwise the
+    // faces as a 2D array (the shader then reads a cube from an array view: wrong, but valid
+    // memory; logged).
+    auto view_type = ConvertImageViewType(info.type);
+    if (info.type == AmdGpu::ImageType::Cube) {
+        if (!image.cube_compatible || range.extent.layers < 6 || range.extent.layers % 6 != 0) {
+            LOG_ERROR(Render_Vulkan,
+                      "cube view of image {:#x} without a cube-compatible image ({}x{}, {} layers)",
+                      image.info.guest_address, image.info.size.width, image.info.size.height,
+                      range.extent.layers);
+            view_type = vk::ImageViewType::e2DArray;
+        } else if (range.extent.layers > 6) {
+            view_type = vk::ImageViewType::eCubeArray;
+        }
+    }
     const vk::ImageViewCreateInfo image_view_ci = {
         .pNext = &usage_ci,
         .image = image.GetImage(),
-        .viewType = ConvertImageViewType(info.type),
+        .viewType = view_type,
         .format = instance.GetSupportedFormat(format, image.format_features),
         .components = info.mapping,
         .subresourceRange{

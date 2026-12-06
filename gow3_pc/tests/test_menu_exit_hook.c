@@ -254,12 +254,20 @@ int main(void) {
     static const unsigned char text_original[GOW3_MENU_TEXT_LENGTH] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
     unsigned original_at = 0;
     n = gow3_menu_build_text_stub(stub, 0x1111, 0x2222, text_original, &original_at);
-    /* 30u: original_at is unsigned (clang does not warn, GCC's -Wsign-compare does). */
-    assert(n <= 64 && original_at == 42 && stub[12] == 0x72 && 14 + stub[13] == 30);
-    assert(stub[14] == 0x81 && stub[15] == 0xfe && gow3_menu_u32(stub + 16) == GOW3_MENU_TEXT_SUBTITLES_ON);
-    assert(stub[20] == 0x74 && 22 + stub[21] == 30);
-    assert(stub[22] == 0x81 && stub[23] == 0xfe && gow3_menu_u32(stub + 24) == GOW3_MENU_TEXT_SUBTITLES_OFF);
-    assert(stub[28] == 0x75 && 30u + stub[29] == original_at && stub[30] == 0x48 && stub[31] == 0xb8);
+    /* The id range, then four `cmp esi, id; je helper` (the footer prompts' texts), a jump to the
+     * original entry, the helper's call at 48 and the original entry at 60 (unsigned compares:
+     * GCC's -Wsign-compare). */
+    assert(n <= 96 && original_at == 60u && stub[12] == 0x72 && 14 + stub[13] == 48);
+    {
+        static const uint32_t ids[] = {GOW3_MENU_TEXT_SUBTITLES_ON, GOW3_MENU_TEXT_SUBTITLES_OFF,
+                                       GOW3_MENU_TEXT_COMMENTARY_ON, GOW3_MENU_TEXT_COMMENTARY_OFF};
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned at = 14 + 8 * i;
+            assert(stub[at] == 0x81 && stub[at + 1] == 0xfe && gow3_menu_u32(stub + at + 2) == ids[i]);
+            assert(stub[at + 6] == 0x74 && at + 8 + stub[at + 7] == 48);
+        }
+    }
+    assert(stub[46] == 0xeb && 48u + stub[47] == original_at && stub[48] == 0x48 && stub[49] == 0xb8);
     assert(stub[0] == 0x89 && stub[1] == 0xf0 && stub[2] == 0x2d && stub[7] == 0x3d);
     assert(gow3_menu_u32(stub + 3) == GOW3_MENU_TEXT_FIRST);
     assert(gow3_menu_u32(stub + 8) == GOW3_MENU_TEXT_LAST - GOW3_MENU_TEXT_FIRST + 1);
@@ -267,14 +275,38 @@ int main(void) {
 
     test_pc_page();
 
-    /* The footer's commentary check: taken as before, else past the prompt while the flag is set. */
+    /* The footer's commentary check: GAME takes the je as the game did, SHOW goes on, SKIP jumps
+     * past the prompt. */
     {
         static const unsigned char site[GOW3_MENU_COMMENTARY_LENGTH] = {0x0f, 0x84, 0x01, 0x01, 0x00, 0x00};
         n = gow3_menu_build_commentary_stub(stub, 0x123456789aULL, site);
-        const uint64_t next = gow3_menu_u64(stub + 25), skip = gow3_menu_u64(stub + 39);
-        assert(n == 47 && stub[0] == 0x74 && 2 + stub[1] == 33 && stub[17] == 0x75 && 19 + stub[18] == 33);
-        assert(gow3_menu_u64(stub + 5) == 0x123456789aULL && stub[13] == 0x83 && stub[14] == 0x38);
+        const uint64_t next = gow3_menu_u64(stub + 46), skip = gow3_menu_u64(stub + 60);
+        assert(n == 68 && stub[0] == 0x74 && 2 + stub[1] == 21);
+        /* Not taken: SKIP jumps to skip, else to next. */
+        assert(stub[2] == 0x50 && gow3_menu_u64(stub + 5) == 0x123456789aULL && stub[13] == 0x83 && stub[15] == GOW3_MENU_PROMPT_SKIP);
+        assert(stub[17] == 0x74 && 19 + stub[18] == 54 && stub[19] == 0xeb && 21 + stub[20] == 40);
+        /* Taken: SHOW goes to next, else to skip. */
+        assert(stub[21] == 0x50 && stub[34] == GOW3_MENU_PROMPT_SHOW && stub[36] == 0x74 && 38 + stub[37] == 40);
+        assert(stub[38] == 0xeb && 40 + stub[39] == 54 && stub[40] == 0xff && stub[54] == 0xff);
         assert(next == (uintptr_t)site + 6 && skip == (uintptr_t)site + 6 + 0x101);
+    }
+    /* The Square prompt: the lea it starts with, or past it while hidden. */
+    {
+        static unsigned char code[GOW3_MENU_SQUARE_RESUME + 8];
+        static const unsigned char lea[] = {0x48, 0x8d, 0x1d, 0x10, 0x00, 0x00, 0x00};
+        static const unsigned char lea_rdi[] = {0x48, 0x8d, 0xbd, 0xe8, 0xfd, 0xff, 0xff};
+        memcpy(code, lea, sizeof(lea));
+        memcpy(code + GOW3_MENU_SQUARE_LEA_RDI, lea_rdi, sizeof(lea_rdi));
+        code[GOW3_MENU_SQUARE_RESUME] = 0xe8;
+        assert(gow3_menu_square_site_ok(code));
+        n = gow3_menu_build_square_stub(stub, 0x123456789aULL, code);
+        assert(n == 69 && stub[0] == 0x50 && stub[15] == 0x75 && 17 + stub[16] == 41);
+        assert(stub[17] == 0x48 && stub[18] == 0xbb && gow3_menu_u64(stub + 19) == (uintptr_t)code + 7 + 0x10);
+        assert(stub[27] == 0xff && gow3_menu_u64(stub + 33) == (uintptr_t)code + 7);
+        assert(stub[41] == 0x44 && stub[42] == 0x88 && stub[48] == 0x48 && stub[50] == 0xbd);
+        assert(stub[55] == 0xff && gow3_menu_u64(stub + 61) == (uintptr_t)code + GOW3_MENU_SQUARE_RESUME);
+        code[GOW3_MENU_SQUARE_RESUME] = 0x90;
+        assert(!gow3_menu_square_site_ok(code));
     }
 
     /* The binding factory's stub: our option range to the helper, the rest to the factory. */

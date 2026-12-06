@@ -194,37 +194,67 @@ static int sensor_shake_enabled(void) {
 static void apply_light_bar(SDL_Gamepad *g);
 enum { DINPUT_OFF, DINPUT_AUTO, DINPUT_FORCE };
 static int dinput_mode(void);
+/* 5 Dec 2026 (an idea from the REDUX fork): opening a controller can take long (a DualShock 4
+ * over Bluetooth, HIDAPI, a driver waking the device), and it ran in the pad calls, on the game's
+ * thread and under the pad lock; a pad SDL could not open was tried again at every read. A
+ * connector thread now opens and closes the gamepad and the DirectInput joystick and hands them
+ * over under the lock, so the pad calls only sample the handle they find. SDL's joystick calls
+ * are thread safe; the window thread pumps the events that keep SDL's device list current.
+ * GOW3_PAD_CONNECT_THREAD=0 opens them in the pad calls again. */
+static int connect_mode=-1; /* 0 also when the thread could not start */
+static int connect_thread_mode(void) {
+    if (connect_mode<0) { const char *e=getenv("GOW3_PAD_CONNECT_THREAD"); connect_mode=!(e && e[0]=='0'); }
+    return connect_mode;
+}
+static int sdl_gamepad_ready(void) {
+    if (!sdl_ready) sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
+    return sdl_ready>0;
+}
+static void start_connector(void);
+/* Opens a gamepad and turns its accelerometer on; no lock needed (the gamepad is not shared yet). */
+static SDL_Gamepad *open_gamepad(SDL_JoystickID id, const char *where) {
+    const uint64_t start=now_us();
+    SDL_Gamepad *g=SDL_OpenGamepad(id);
+    if (!g) return NULL;
+    const uint64_t opened=now_us();
+    char sensor[160];
+    if (!sensor_shake_enabled()) {
+        snprintf(sensor,sizeof(sensor),"the gamepad's accelerometer is not read (GOW3_SENSOR_SHAKE=0)");
+    } else if (SDL_GamepadHasSensor(g,SDL_SENSOR_ACCEL) && SDL_SetGamepadSensorEnabled(g,SDL_SENSOR_ACCEL,true)) {
+        snprintf(sensor,sizeof(sensor),"the gamepad's accelerometer also shakes it (%.0f reports/s; GOW3_SENSOR_SHAKE=0: off)",
+                 SDL_GetGamepadSensorDataRate(g,SDL_SENSOR_ACCEL));
+    } else {
+        /* Steam Input, DS4Windows or DSX show a DualShock 4 or DualSense as an Xbox controller:
+         * SDL then sees no sensor. */
+        snprintf(sensor,sizeof(sensor),"no accelerometer on this gamepad through SDL (type %d)%s",
+                 (int)SDL_GetGamepadType(g),
+                 SDL_GamepadHasSensor(g,SDL_SENSOR_ACCEL) ? ": it could not be turned on" :
+                 "; Steam Input, DS4Windows or DSX hide it");
+    }
+    const char *name=SDL_GetGamepadName(g);
+    printf("Runtime: gamepad connected: %s (opened in %.1f ms, set up in %.1f ms, %s)\nRuntime: %s\n",
+           name ? name : "?",(opened-start)/1000.0,(now_us()-opened)/1000.0,where,sensor);
+    return g;
+}
+/* Under lock: g becomes the gamepad the pad calls sample. */
+static void attach_gamepad(SDL_Gamepad *g) {
+    gamepad=g; ++connected_count;
+    memset(&sensor_shake,0,sizeof(sensor_shake));
+    apply_light_bar(g); /* SDL queues the report to its rumble thread */
+}
 /* Opens the first gamepad SDL knows about; called under lock. None with GOW3_DINPUT=force: every
  * controller is read as a DirectInput one (current_joystick). */
 static SDL_Gamepad *current_gamepad(void) {
-    if (!sdl_ready) sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
-    if (sdl_ready<0 || dinput_mode()==DINPUT_FORCE) return NULL;
+    if (!sdl_gamepad_ready()) return NULL;
+    if (connect_thread_mode()) start_connector();
+    if (connect_thread_mode()) return gamepad;
+    if (dinput_mode()==DINPUT_FORCE) return NULL;
     if (gamepad && !SDL_GamepadConnected(gamepad)) { SDL_CloseGamepad(gamepad); gamepad=NULL; }
     if (!gamepad) {
         int count=0;
         SDL_JoystickID *ids=SDL_GetGamepads(&count);
-        if (ids && count>0) {
-            gamepad=SDL_OpenGamepad(ids[0]);
-            if (gamepad) {
-                ++connected_count; printf("Runtime: gamepad connected: %s\n",SDL_GetGamepadName(gamepad));
-                apply_light_bar(gamepad);
-                if (!sensor_shake_enabled()) {
-                    puts("Runtime: the gamepad's accelerometer is not read (GOW3_SENSOR_SHAKE=0)");
-                } else if (SDL_GamepadHasSensor(gamepad,SDL_SENSOR_ACCEL) &&
-                           SDL_SetGamepadSensorEnabled(gamepad,SDL_SENSOR_ACCEL,true)) {
-                    printf("Runtime: the gamepad's accelerometer also shakes it (%.0f reports/s; GOW3_SENSOR_SHAKE=0: off)\n",
-                           SDL_GetGamepadSensorDataRate(gamepad,SDL_SENSOR_ACCEL));
-                    memset(&sensor_shake,0,sizeof(sensor_shake));
-                } else {
-                    /* Steam Input, DS4Windows or DSX show a DualShock 4 or DualSense as an Xbox
-                     * controller: SDL then sees no sensor. */
-                    printf("Runtime: no accelerometer on this gamepad through SDL (type %d)%s\n",
-                           (int)SDL_GetGamepadType(gamepad),
-                           SDL_GamepadHasSensor(gamepad,SDL_SENSOR_ACCEL) ? ": it could not be turned on" :
-                           "; Steam Input, DS4Windows or DSX hide it");
-                }
-            }
-        }
+        SDL_Gamepad *g=ids && count>0 ? open_gamepad(ids[0],"in the pad call") : NULL;
+        if (g) attach_gamepad(g);
         SDL_free(ids);
     }
     return gamepad;
@@ -260,30 +290,131 @@ static int dinput_mode(void) {
     }
     return mode;
 }
+/* Opens the first joystick that is not a gamepad (any with GOW3_DINPUT=force); no lock needed. */
+static SDL_Joystick *open_joystick(const char *where) {
+    SDL_Joystick *j=NULL;
+    int count=0;
+    SDL_JoystickID *ids=SDL_GetJoysticks(&count);
+    for (int i=0;ids && i<count && !j;++i) {
+        if (dinput_mode()!=DINPUT_FORCE && SDL_IsGamepad(ids[i])) continue;
+        const uint64_t start=now_us();
+        j=SDL_OpenJoystick(ids[i]);
+        if (j) {
+            printf("Runtime: DirectInput controller connected: %s (%d axes, %d hats, %d buttons; sticks from axes %d,%d,%d,%d, triggers %d,%d, shake %d; opened in %.1f ms, %s)\n",
+                   SDL_GetJoystickName(j),SDL_GetNumJoystickAxes(j),SDL_GetNumJoystickHats(j),
+                   SDL_GetNumJoystickButtons(j),dinput_axes[0],dinput_axes[1],dinput_axes[2],dinput_axes[3],
+                   dinput_axes[4],dinput_axes[5],dinput_axes[6],(now_us()-start)/1000.0,where);
+        }
+    }
+    SDL_free(ids);
+    return j;
+}
+/* Under lock: j becomes the joystick the pad calls sample. */
+static void attach_joystick(SDL_Joystick *j) {
+    joystick=j; ++connected_count;
+    memset(&axis_shake,0,sizeof(axis_shake));
+}
 static SDL_Joystick *current_joystick(void) {
+    if (connect_thread_mode()) return joystick; /* the connector opens it */
     if (joystick && !SDL_JoystickConnected(joystick)) { SDL_CloseJoystick(joystick); joystick=NULL; }
     if (gamepad || sdl_ready<0 || dinput_mode()==DINPUT_OFF) {
         if (joystick) { SDL_CloseJoystick(joystick); joystick=NULL; }
         return NULL;
     }
     if (!joystick) {
-        int count=0;
-        SDL_JoystickID *ids=SDL_GetJoysticks(&count);
-        for (int i=0;ids && i<count && !joystick;++i) {
-            if (dinput_mode()!=DINPUT_FORCE && SDL_IsGamepad(ids[i])) continue;
-            joystick=SDL_OpenJoystick(ids[i]);
-            if (joystick) {
-                ++connected_count;
-                printf("Runtime: DirectInput controller connected: %s (%d axes, %d hats, %d buttons; sticks from axes %d,%d,%d,%d, triggers %d,%d, shake %d)\n",
-                       SDL_GetJoystickName(joystick),SDL_GetNumJoystickAxes(joystick),SDL_GetNumJoystickHats(joystick),
-                       SDL_GetNumJoystickButtons(joystick),dinput_axes[0],dinput_axes[1],dinput_axes[2],dinput_axes[3],
-                       dinput_axes[4],dinput_axes[5],dinput_axes[6]);
-                memset(&axis_shake,0,sizeof(axis_shake));
-            }
-        }
-        SDL_free(ids);
+        SDL_Joystick *j=open_joystick("in the pad call");
+        if (j) attach_joystick(j);
     }
     return joystick;
+}
+/* Rumble for the connector thread to send: SDL_RumbleGamepad waited 218 ms in scePadSetVibration
+ * for a controller going away (an Xbox 360 one through XInput), holding the game. The newest
+ * request replaces one not sent yet. */
+static pthread_mutex_t rumble_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rumble_wake=PTHREAD_COND_INITIALIZER;
+static struct { int pending; uint16_t low, high; uint32_t ms; } rumble;
+static void request_rumble(uint16_t low, uint16_t high, uint32_t ms) {
+    pthread_mutex_lock(&rumble_lock);
+    rumble.pending=1; rumble.low=low; rumble.high=high; rumble.ms=ms;
+    pthread_cond_signal(&rumble_wake);
+    pthread_mutex_unlock(&rumble_lock);
+}
+/* Waits until the monotonic time until_us or a rumble request; 1 with the request taken. */
+static int wait_rumble(uint64_t until_us, uint16_t *low, uint16_t *high, uint32_t *ms) {
+    pthread_mutex_lock(&rumble_lock);
+    while (!rumble.pending) {
+        const uint64_t now=now_us();
+        if (now>=until_us) break;
+        struct timespec at;
+        clock_gettime(CLOCK_REALTIME,&at);
+        const uint64_t ns=(uint64_t)at.tv_nsec+(until_us-now)*1000u;
+        at.tv_sec+=(time_t)(ns/1000000000u); at.tv_nsec=(long)(ns%1000000000u);
+        pthread_cond_timedwait(&rumble_wake,&rumble_lock,&at);
+    }
+    const int taken=rumble.pending;
+    if (taken) { *low=rumble.low; *high=rumble.high; *ms=rumble.ms; rumble.pending=0; }
+    pthread_mutex_unlock(&rumble_lock);
+    return taken;
+}
+/* The connector thread: every 250 ms it closes a controller that went away and opens the first
+ * one there is (a gamepad before a DirectInput joystick), then hands it over under the lock; in
+ * between it sends the rumble the game asks for. It keeps its own copies: only it changes
+ * gamepad and joystick, and only it rumbles. */
+static void *pad_connector(void *arg) {
+    (void)arg;
+    SDL_Gamepad *g=NULL;
+    SDL_Joystick *j=NULL;
+    for (;;) {
+        if (g && !SDL_GamepadConnected(g)) {
+            pthread_mutex_lock(&lock); gamepad=NULL; pthread_mutex_unlock(&lock);
+            const char *name=SDL_GetGamepadName(g);
+            printf("Runtime: gamepad disconnected: %s\n",name ? name : "?");
+            SDL_CloseGamepad(g); g=NULL;
+        }
+        if (!g && dinput_mode()!=DINPUT_FORCE) {
+            int count=0;
+            SDL_JoystickID *ids=SDL_GetGamepads(&count);
+            if (ids && count>0 && (g=open_gamepad(ids[0],"connector thread"))) {
+                pthread_mutex_lock(&lock); attach_gamepad(g); pthread_mutex_unlock(&lock);
+            }
+            SDL_free(ids);
+        }
+        if (j && (g || !SDL_JoystickConnected(j))) {
+            pthread_mutex_lock(&lock); joystick=NULL; pthread_mutex_unlock(&lock);
+            if (!g) printf("Runtime: DirectInput controller disconnected: %s\n",SDL_GetJoystickName(j));
+            SDL_CloseJoystick(j); j=NULL;
+        }
+        if (!g && !j && dinput_mode()!=DINPUT_OFF && (j=open_joystick("connector thread"))) {
+            pthread_mutex_lock(&lock); attach_joystick(j); pthread_mutex_unlock(&lock);
+        }
+        const uint64_t next_scan=now_us()+250000;
+        uint16_t low, high; uint32_t ms;
+        while (wait_rumble(next_scan,&low,&high,&ms)) {
+            const uint64_t start=now_us();
+            if (g) SDL_RumbleGamepad(g,low,high,ms);
+            const uint64_t took=now_us()-start;
+            if (took>=20000) printf("Runtime: rumble took %.1f ms (connector thread)\n",took/1000.0);
+        }
+    }
+    return NULL;
+}
+/* Called under lock. */
+static void start_connector(void) {
+    static int started;
+    if (started) return;
+    started=1;
+    dinput_mode(); sensor_shake_enabled(); /* their settings are read once, here, not on two threads */
+    pthread_t thread;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&thread,&attr,pad_connector,NULL)==0) {
+        puts("Runtime: gamepads are opened on a connector thread (GOW3_PAD_CONNECT_THREAD=0: on the game thread)");
+    } else {
+        puts("Runtime: the pad connector thread could not start: gamepads are opened on the game thread");
+        connect_mode=0;
+    }
+    pthread_attr_destroy(&attr);
 }
 static uint8_t joystick_axis(SDL_Joystick *j, int index) {
     return index>=0 && index<SDL_GetNumJoystickAxes(j) ? axis(SDL_GetJoystickAxis(j,index)) : 128;
@@ -735,7 +866,7 @@ static int sample_mouse(PadData *d) {
     vy+=(dy/dt-vy)*blend;
     /* 22 Nov 2026 (GitHub #211, "like Part I"): pushing a dumpster or a pallet with the mouse
      * and keys, the camera stays free (runtime_mouselook.c turns it) and, while the left stick
-     * pushes forward, the right stick steers the object towards where the camera looks: a
+     * moves Joel, the right stick steers the object towards where the camera looks: a
      * deflection that grows with the angle between them (full past PUSH_FULL degrees, where the
      * object turns about 33 degrees/s), then the stick boost up to PUSH_BOOST times for wider
      * angles; under PUSH_DEAD degrees nothing. Without a captured mouse, or with a controller
@@ -750,19 +881,20 @@ static int sample_mouse(PadData *d) {
             gow3gpu_mouse_look_pause(0);
             vx=vy=0;
             /* 22 Nov 2026 (the player: pulling should not turn the dumpster round; looking back
-             * with W Joel should pull towards the camera): W and S move along the camera, as in
-             * Part I. Where that way is within about 90 degrees of the object's front Joel pushes
-             * and the front turns towards it; otherwise he pulls, walking backwards, and the front
-             * turns away from it, so his back points where the camera looks. A band of
-             * PULL_HYSTERESIS degrees keeps the choice from flipping around 90.
-             * The left stick is left alone: the game already reads it against the camera's shown
-             * direction (which the free camera writes), so W looking back is a pull for the game
-             * too. Turning it into stick back made the game push away from the camera instead (the
-             * player's test), and a sign check that measured the turn while pulling only flipped
-             * back and forth. GOW3_PULL_STEER_SIGN=-1 turns the steering the other way while
-             * pulling. */
-            const float stick=(128.0f-(float)d->left_y)/127.5f;
-            const float forward=stick;
+             * with W Joel should pull towards the camera), 29 Nov (WASD move Joel along the camera
+             * and the object turns until it lies along the camera): the left stick is left alone,
+             * as the game already reads it against the camera's shown direction (which the free
+             * camera writes; turning W into stick back made the game push away from the camera in
+             * the player's test, and sending only the object's axis as the left stick made
+             * everything wrong). While any of WASD moves Joel, the object's axis turns towards
+             * the camera's: its front where the camera looks when that is within about 90 degrees
+             * of the front (Joel pushes ahead of him), otherwise its back, so Joel's back points
+             * where the camera looks and W pulls. A band of PULL_HYSTERESIS degrees keeps the
+             * choice from flipping around 90. GOW3_PULL_STEER_SIGN=-1 turns the steering the other
+             * way with the back aligned. */
+            const float stick_x=((float)d->left_x-128.0f)/127.5f, stick_y=(128.0f-(float)d->left_y)/127.5f;
+            const float forward=sqrtf(stick_x*stick_x+stick_y*stick_y);
+            const int moving=forward>0.3f;
             float aim=error, sx=0.0f, boost=1.0f;
             static int pulling;
             static float pull_sign;
@@ -770,14 +902,13 @@ static int sample_mouse(PadData *d) {
                 const char *e=getenv("GOW3_PULL_STEER_SIGN");
                 pull_sign=e && e[0]=='-' ? -1.0f : 1.0f;
             }
-            if (fabsf(stick)>0.3f) {
-                const float move=stick>0.0f ? error : wrap_angle(error+180.0f); /* the way to go vs the front */
+            if (moving) {
                 const float limit=pulling ? 90.0f-PULL_HYSTERESIS : 90.0f+PULL_HYSTERESIS;
-                pulling=fabsf(move)>limit;
-                aim=pulling ? wrap_angle(move+180.0f) : move;
+                pulling=fabsf(error)>limit;
+                aim=pulling ? wrap_angle(error+180.0f) : error;
             }
             const float angle=fabsf(aim);
-            if (fabsf(stick)>0.3f && angle>PUSH_DEAD) {
+            if (moving && angle>PUSH_DEAD) {
                 sx=0.25f+0.75f*fminf(1.0f,(angle-PUSH_DEAD)/(PUSH_FULL-PUSH_DEAD));
                 if (aim>0.0f) sx=-sx; /* a negative stick x raises the heading */
                 if (pulling) sx*=pull_sign;
@@ -915,6 +1046,13 @@ static const uint32_t *dinput_button_map(void) {
     }
     return map;
 }
+/* Steps of the pad call under way (pad_call_lock clears them): a slow call logs the slowest. */
+enum { PAD_MARKS=24 };
+static struct { const char *name; uint64_t at; } pad_marks[PAD_MARKS];
+static int pad_mark_count;
+static void pad_mark(const char *name) {
+    if (pad_mark_count<PAD_MARKS) { pad_marks[pad_mark_count].name=name; pad_marks[pad_mark_count].at=now_us(); ++pad_mark_count; }
+}
 static void sample_host(PadData *d) {
     memset(d,0,sizeof(*d));
     d->left_x=d->left_y=d->right_x=d->right_y=128;
@@ -922,14 +1060,20 @@ static void sample_host(PadData *d) {
     d->connected=1; d->connected_count=connected_count ? connected_count : 1;
     d->timestamp=now_us();
     SDL_Gamepad *g=current_gamepad();
+    pad_mark("gamepad");
     prompt_activity.keyboard=prompt_activity.gamepad=0;
     runtime_menu_exit_tick();
+    pad_mark("menu exit");
+    runtime_gamesettings_tick(); /* before the overlay check: its sliders apply while it is open */
+    pad_mark("game settings");
     if (gow3gpu_overlay_captures_input()) return; /* settings menu open: neutral input */
     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
     bool walk_held=false;
+    pad_mark("overlay and keyboard state");
     sync_controls();
-    runtime_gamesettings_tick();
+    pad_mark("controls");
     publish_pad_prompts(g);
+    pad_mark("pad prompts");
     int keyboard_used=0, gamepad_used=0;
     if (g) {
         for (size_t i=0;i<pad_map.count;++i)
@@ -965,6 +1109,7 @@ static void sample_host(PadData *d) {
             }
         }
     }
+    pad_mark("gamepad state");
     SDL_Joystick *j=g ? NULL : current_joystick();
     if (j) {
         d->left_x=joystick_axis(j,dinput_axes[0]); d->left_y=joystick_axis(j,dinput_axes[1]);
@@ -992,6 +1137,7 @@ static void sample_host(PadData *d) {
         gamepad_used=d->buttons || d->l2>64 || d->r2>64 || abs(d->left_x-128)>64 ||
                      abs(d->left_y-128)>64 || abs(d->right_x-128)>64 || abs(d->right_y-128)>64;
     }
+    pad_mark("joystick");
     /* The keyboard works with or without a gamepad: its buttons add to the pad's, and a stick
      * follows the keys only while one of them is held. GOW3_KEYBOARD=0 turns it off (typing in
      * another window that lost the focus to the game would otherwise press buttons). */
@@ -1007,7 +1153,9 @@ static void sample_host(PadData *d) {
     }
     limit_left_stick(d,walk_state(walk_held),controls.walk_speed);
     if (gamepad_used) gamepad_used_at=d->timestamp;
+    pad_mark("keys");
     if (sample_mouse(d)) keyboard_used=1;
+    pad_mark("mouse");
     if (d->buttons & BTN_L2) d->l2=255;
     __atomic_store_n(&pad_aim_held,(d->buttons & BTN_L2) || d->l2>30,__ATOMIC_RELAXED);
     if (d->buttons & BTN_R2) d->r2=255;
@@ -1026,44 +1174,79 @@ static struct { uint32_t buttons; int stick[4]; float mouse[2]; int kbm, pad; } 
 static int replay_armed;      /* 1 while a GOW3_PAD_REPLAY recording plays, 2 once it ended */
 static int record_armed;      /* GOW3_PAD_RECORD: 1 after the token "record", 2 once recording */
 static uint64_t replay_start; /* 0: (re)start at the next sample */
-static void read_inject(void) {
-    static const char *path; static int checked; static uint64_t last_check; static struct timespec mtime;
-    if (!checked) { path=getenv("GOW3_PAD_FILE"); checked=1; }
-    if (!path || !*path) return;
-    uint64_t now=now_us();
-    if (now-last_check<20000) return;
-    last_check=now;
-    struct stat st;
-    if (stat(path,&st)!=0) return;
+/* 5 Dec 2026: the file was checked (stat, and fopen when it changed) every 20 ms inside the pad
+ * call; one check held the game 126 ms (the launcher sets GOW3_PAD_FILE for every start, so
+ * players had it too). A watcher thread reads it now and leaves the parsed tokens here, with a
+ * new generation for each read; read_inject takes them in the pad call. */
+typedef struct { uint32_t buttons; int stick[4]; float mouse[2]; int kbm, pad, replay, record; } InjectRead;
+static pthread_mutex_t inject_lock=PTHREAD_MUTEX_INITIALIZER;
+static InjectRead inject_next;
+static unsigned inject_generation;
+static void *pad_file_watcher(void *arg) {
+    const char *path=arg;
+    struct timespec mtime={0,0};
+    for (;; SDL_Delay(20)) {
+        struct stat st;
+        if (stat(path,&st)!=0) continue;
 #ifdef _WIN32
-    /* Whole-second mtimes: the size tells two edits within a second apart. */
-    if (st.st_mtime==mtime.tv_sec && st.st_size==mtime.tv_nsec) return;
-    mtime=(struct timespec){st.st_mtime,(long)st.st_size};
+        /* Whole-second mtimes: the size tells two edits within a second apart. */
+        if (st.st_mtime==mtime.tv_sec && st.st_size==mtime.tv_nsec) continue;
+        mtime=(struct timespec){st.st_mtime,(long)st.st_size};
 #else
-    if (st.st_mtim.tv_sec==mtime.tv_sec && st.st_mtim.tv_nsec==mtime.tv_nsec) return;
-    mtime=st.st_mtim;
+        if (st.st_mtim.tv_sec==mtime.tv_sec && st.st_mtim.tv_nsec==mtime.tv_nsec) continue;
+        mtime=st.st_mtim;
 #endif
-    FILE *f=fopen(path,"r");
-    if (!f) return;
-    static const char *sticks[]={"lx=","ly=","rx=","ry="};
-    injected.buttons=0;
-    for (int i=0;i<4;++i) injected.stick[i]=-1;
-    injected.mouse[0]=injected.mouse[1]=0;
-    injected.kbm=injected.pad=0;
-    char token[64];
-    while (fscanf(f,"%63s",token)==1) {
-        if (!strcmp(token,"replay") && replay_armed!=1) { replay_armed=1; replay_start=0; } /* GOW3_PAD_REPLAY */
-        if (!strcmp(token,"record") && record_armed==0) record_armed=1; /* GOW3_PAD_RECORD */
-        for (size_t i=0;i<sizeof(ps_names)/sizeof(*ps_names);++i) if (!strcmp(token,ps_names[i].name)) injected.buttons|=ps_names[i].ps;
-        for (int i=0;i<4;++i) if (!strncmp(token,sticks[i],3)) { int v=atoi(token+3); injected.stick[i]=v<0 ? 0 : v>255 ? 255 : v; }
-        if (!strncmp(token,"mx=",3)) injected.mouse[0]=(float)atof(token+3);
-        if (!strncmp(token,"my=",3)) injected.mouse[1]=(float)atof(token+3);
-        if (!strcmp(token,"kbm")) injected.kbm=1;
-        if (!strcmp(token,"pad")) injected.pad=1;
+        FILE *f=fopen(path,"r");
+        if (!f) continue;
+        static const char *sticks[]={"lx=","ly=","rx=","ry="};
+        InjectRead r={0,{-1,-1,-1,-1},{0,0},0,0,0,0};
+        char token[64];
+        while (fscanf(f,"%63s",token)==1) {
+            if (!strcmp(token,"replay")) r.replay=1; /* GOW3_PAD_REPLAY */
+            if (!strcmp(token,"record")) r.record=1; /* GOW3_PAD_RECORD */
+            for (size_t i=0;i<sizeof(ps_names)/sizeof(*ps_names);++i) if (!strcmp(token,ps_names[i].name)) r.buttons|=ps_names[i].ps;
+            for (int i=0;i<4;++i) if (!strncmp(token,sticks[i],3)) { int v=atoi(token+3); r.stick[i]=v<0 ? 0 : v>255 ? 255 : v; }
+            if (!strncmp(token,"mx=",3)) r.mouse[0]=(float)atof(token+3);
+            if (!strncmp(token,"my=",3)) r.mouse[1]=(float)atof(token+3);
+            if (!strcmp(token,"kbm")) r.kbm=1;
+            if (!strcmp(token,"pad")) r.pad=1;
+        }
+        fclose(f);
+        pthread_mutex_lock(&inject_lock);
+        inject_next=r; ++inject_generation;
+        pthread_mutex_unlock(&inject_lock);
+        printf("Runtime: pad file: buttons 0x%x sticks %d %d %d %d\n",r.buttons,
+               r.stick[0],r.stick[1],r.stick[2],r.stick[3]);
     }
-    fclose(f);
-    printf("Runtime: pad file: buttons 0x%x sticks %d %d %d %d\n",injected.buttons,
-           injected.stick[0],injected.stick[1],injected.stick[2],injected.stick[3]);
+    return NULL;
+}
+static void read_inject(void) {
+    static int started; static unsigned taken;
+    if (!started) {
+        started=1;
+        const char *path=getenv("GOW3_PAD_FILE");
+        if (path && *path) {
+            pthread_t thread;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&thread,&attr,pad_file_watcher,(void *)path)!=0)
+                printf("Runtime: the pad file watcher could not start: %s is not read\n",path);
+            pthread_attr_destroy(&attr);
+        }
+    }
+    pthread_mutex_lock(&inject_lock);
+    const int fresh=inject_generation!=taken;
+    const InjectRead r=inject_next;
+    taken=inject_generation;
+    pthread_mutex_unlock(&inject_lock);
+    if (!fresh) return;
+    injected.buttons=r.buttons;
+    memcpy(injected.stick,r.stick,sizeof(r.stick));
+    injected.mouse[0]=r.mouse[0]; injected.mouse[1]=r.mouse[1];
+    injected.kbm=r.kbm; injected.pad=r.pad;
+    if (r.replay && replay_armed!=1) { replay_armed=1; replay_start=0; }
+    if (r.record && record_armed==0) record_armed=1;
 }
 /* GOW3_PAD_RECORD=<file>: F9 starts and stops recording the pad state (gamepad or keyboard) with
  * the time since F9; GOW3_PAD_REPLAY=<file> plays such a recording back, started by the token
@@ -1153,10 +1336,14 @@ static void sample(PadData *d) {
     sample_host(d);
     if (gow3gpu_overlay_captures_input()) { hold_after_capture=1; click.side=-1; return; }
     record_sample(d); /* the click sources as they are: a replay plays them again */
+    pad_mark("record");
     read_inject();
+    pad_mark("pad file");
     update_prompt_device(prompt_activity.keyboard || injected.kbm,prompt_activity.gamepad || injected.pad,
                          prompt_activity.connected);
+    pad_mark("prompt device");
     replay_sample(d);
+    pad_mark("replay");
     d->buttons|=injected.buttons;
     if (injected.buttons & BTN_L2) d->l2=255;
     if (injected.buttons & BTN_R2) d->r2=255;
@@ -1175,12 +1362,60 @@ static void sample(PadData *d) {
     }
     play_click(d);
     play_shake(d);
+    pad_mark("click and shake");
     if (hold_after_capture) {
         if (d->buttons) d->buttons=0;
         else hold_after_capture=0;
     }
 }
 
+/* A pad call that holds the game thread SLOW_PAD_US or more is logged, with its time waiting for
+ * the pad lock (at most a line a second; the others are counted in the next line). */
+enum { SLOW_PAD_US=5000 };
+typedef struct { const char *name; uint64_t start, locked; } PadCall;
+static PadCall pad_call_lock(const char *name) {
+    PadCall c={name,now_us(),0};
+    pthread_mutex_lock(&lock);
+    c.locked=now_us();
+    pad_mark_count=0;
+    return c;
+}
+static void pad_call_unlock(const PadCall *c) {
+    static uint64_t last_line; static unsigned unlogged;
+    const uint64_t end=now_us();
+    int log=0; unsigned others=0;
+    if (end-c->start>=SLOW_PAD_US) {
+        if (end-last_line>=1000000) { log=1; others=unlogged; unlogged=0; last_line=end; }
+        else ++unlogged;
+    }
+    /* The three slowest steps, from the marks (under the lock: the next call clears them). */
+    char steps[160]="";
+    if (log) {
+        int top[3]={-1,-1,-1};
+        for (int i=0;i<pad_mark_count;++i) {
+            const uint64_t ti=pad_marks[i].at-(i ? pad_marks[i-1].at : c->locked);
+            for (int r=0;r<3;++r) {
+                const int o=top[r];
+                if (o<0 || ti>pad_marks[o].at-(o ? pad_marks[o-1].at : c->locked)) {
+                    for (int s=2;s>r;--s) top[s]=top[s-1];
+                    top[r]=i; break;
+                }
+            }
+        }
+        size_t used=0;
+        for (int r=0;r<3 && top[r]>=0 && used<sizeof(steps);++r) {
+            const int i=top[r];
+            used+=(size_t)snprintf(steps+used,sizeof(steps)-used,"%s%s %.1f ms",r ? ", " : "; slowest: ",
+                                   pad_marks[i].name,(pad_marks[i].at-(i ? pad_marks[i-1].at : c->locked))/1000.0);
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if (!log) return;
+    char more[64]="";
+    if (others) snprintf(more,sizeof(more),"; %u more since the last line",others);
+    printf("Runtime: slow pad call: %s held the game thread %.1f ms (%.1f ms waiting for the pad lock%s)%s\n",
+           c->name,(end-c->start)/1000.0,(c->locked-c->start)/1000.0,more,steps);
+}
 static ABI int32_t pad_init(void) { pthread_mutex_lock(&lock); initialized=1; pthread_mutex_unlock(&lock); return 0; }
 static ABI int32_t pad_open(int32_t user, int32_t type, int32_t index, const void *param) {
     (void)param;
@@ -1205,10 +1440,10 @@ uint32_t runtime_pad_buttons(void) { return __atomic_load_n(&game_buttons,__ATOM
 static ABI int32_t pad_read_state(int32_t handle, PadData *data) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     if (!data) return ERR_INVALID_ARG;
-    pthread_mutex_lock(&lock);
+    const PadCall call=pad_call_lock("scePadReadState");
     sample(data); ++reads;
     __atomic_store_n(&game_buttons,data->buttons,__ATOMIC_RELAXED);
-    pthread_mutex_unlock(&lock);
+    pad_call_unlock(&call);
     return 0;
 }
 /* Buffered reads consume reports. Tight polling must not synthesize an
@@ -1225,12 +1460,12 @@ static int buffered_report(PadData *out,const PadData *sampled) {
 static ABI int32_t pad_read(int32_t handle, PadData *data, int32_t count) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     if (!data || count<1 || count>64) return ERR_INVALID_ARG;
-    pthread_mutex_lock(&lock);
+    const PadCall call=pad_call_lock("scePadRead");
     PadData sampled;
     sample(&sampled); ++reads;
     __atomic_store_n(&game_buttons,sampled.buttons,__ATOMIC_RELAXED);
     int result=buffered_report(data,&sampled);
-    pthread_mutex_unlock(&lock);
+    pad_call_unlock(&call);
     return result;
 }
 static ABI int32_t pad_info(int32_t handle, ControllerInfo *info) {
@@ -1240,10 +1475,10 @@ static ABI int32_t pad_info(int32_t handle, ControllerInfo *info) {
     info->pixel_density=44.86f; info->resolution_x=1920; info->resolution_y=943;
     info->dead_zone_left=info->dead_zone_right=2;
     info->connection_type=0; info->connected=1; info->device_class=0;
-    pthread_mutex_lock(&lock);
+    const PadCall call=pad_call_lock("scePadGetControllerInformation");
     current_gamepad();
     info->connected_count=connected_count ? connected_count : 1;
-    pthread_mutex_unlock(&lock);
+    pad_call_unlock(&call);
     return 0;
 }
 /* 11 Nov 2026: with vibration off in the settings (the launcher's Controller tab, the in-game
@@ -1253,13 +1488,14 @@ static ABI int32_t pad_vibration(int32_t handle, const uint8_t *param) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;
     if (!param) return ERR_INVALID_ARG;
     const int enabled=gow3gpu_controls_vibration();
-    pthread_mutex_lock(&lock);
+    const PadCall call=pad_call_lock("scePadSetVibration");
     static int logged=-1;
     if (enabled!=logged) { logged=enabled; printf("Runtime: controller vibration %s\n",enabled ? "on" : "off"); }
-    SDL_Gamepad *g=current_gamepad();
-    if (g) SDL_RumbleGamepad(g,enabled ? (uint16_t)(param[0]*257) : 0,enabled ? (uint16_t)(param[1]*257) : 0,
-                             enabled ? 1000 : 0);
-    pthread_mutex_unlock(&lock);
+    const uint16_t low=enabled ? (uint16_t)(param[0]*257) : 0, high=enabled ? (uint16_t)(param[1]*257) : 0;
+    SDL_Gamepad *g=current_gamepad(); /* starts the connector thread */
+    if (connect_thread_mode()) request_rumble(low,high,enabled ? 1000 : 0);
+    else if (g) SDL_RumbleGamepad(g,low,high,enabled ? 1000 : 0);
+    pad_call_unlock(&call);
     return 0;
 }
 static ABI int32_t pad_ok_handle(int32_t handle) { return handle==PAD_HANDLE && opened ? 0 : ERR_INVALID_HANDLE; }
@@ -1281,10 +1517,10 @@ static void set_light_bar(uint8_t r, uint8_t g, uint8_t b) {
         seen[seen_count++]=rgb;
         printf("Runtime: light bar colour %06x\n",rgb);
     }
-    pthread_mutex_lock(&lock);
+    const PadCall call=pad_call_lock("scePadSetLightBar");
     light_bar[0]=r; light_bar[1]=g; light_bar[2]=b; light_bar_set=1;
     apply_light_bar(current_gamepad());
-    pthread_mutex_unlock(&lock);
+    pad_call_unlock(&call);
 }
 static ABI int32_t pad_light_bar(int32_t handle, const uint8_t *rgb) {
     if (handle!=PAD_HANDLE || !opened) return ERR_INVALID_HANDLE;

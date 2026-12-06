@@ -1,6 +1,8 @@
 /* Minimal x86-64 native loader experiment. Not a PS4 emulator or game port. */
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +21,8 @@
 #include "near_gap.h"
 #include "runtime_mouselook.h"
 #include "runtime_gamesettings.h"
+#include "runtime_render_settings.h"
+#include "runtime_post_effects.h"
 #include "gpu/gow3gpu.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
@@ -902,6 +906,468 @@ static int install_jump(uint64_t at, unsigned length, unsigned char *stub) {
     return 1;
 }
 
+/* The persistent Molotov point light uses a fixed linear RGB ratio while its
+ * intensity flickers. Its pool of fire has a larger radius than the flame on
+ * the bottle. Burning barrels use a separate flickering point light above
+ * the rim and a short-range fill inside the barrel. */
+static int trace_fire_shadow_selection;
+static int trace_dynamic_barrels_only;
+static int anchor_views_installed;
+static _Atomic uint32_t fire_shadow_atlas_assignments;
+
+static int is_barrel_palette(const float color[3]) {
+    return color[0] > 0.0f && color[2] == 0.0f &&
+           color[1] >= color[0] * 0.49f && color[1] <= color[0] * 0.65f;
+}
+
+/* A barrel's enlarged point light can reach the view after the original
+ * emitter has been culled. Let the point-light builder test the new bounds. */
+static ABI int barrel_needs_view_test(const unsigned char *source) {
+    if (!gow3gpu_pc_setting(GOW3_PC_FIRE_SHADOWS) || source[0x10d] != 1) return 0;
+    float color[3], radius;
+    memcpy(color, source + 0xc8, sizeof(color));
+    memcpy(&radius, source + 0xc4, sizeof(radius));
+    return radius >= 0.8f && is_barrel_palette(color);
+}
+
+static int install_barrel_view_test(unsigned char *stub, Segment *segments, uint64_t count) {
+    const uint64_t at = 0xA97020;
+    static const unsigned char original[] = {0x41,0x8b,0x47,0x0c,0x44,0x0f,0xa3,0xe8,0x73,0x34};
+    if (!mapped(segments, count, at, sizeof(original)) ||
+        memcmp(image + at, original, sizeof(original))) return 0;
+
+    static const unsigned char code[] = {
+        0x41,0x8b,0x47,0x0c, 0x44,0x0f,0xa3,0xe8, /* original view mask */
+        0x72,0x17,                               /* jc submit */
+        0x56, 0x48,0x83,0xec,0x08,              /* save rsi, align stack */
+        0x4c,0x89,0xff,                         /* mov rdi, r15 */
+        0x48,0xb8,0,0,0,0,0,0,0,0,             /* movabs rax, classifier */
+        0xff,0xd0,                               /* call rax */
+        0x48,0x83,0xc4,0x08, 0x5e,              /* restore stack and rsi */
+        0x85,0xc0, 0x74,0x0e,                  /* test eax, eax; jz skip */
+        0xff,0x25,0,0,0,0, 0,0,0,0,0,0,0,0,    /* submit */
+        0xff,0x25,0,0,0,0, 0,0,0,0,0,0,0,0,    /* skip */
+    };
+    const uintptr_t classify = (uintptr_t)barrel_needs_view_test;
+    const uintptr_t submit = (uintptr_t)(image + at + sizeof(original));
+    const uintptr_t skip = (uintptr_t)(image + 0xA9705E);
+    memcpy(stub, code, sizeof(code));
+    /* The original mask's taken path goes directly to the submit relay. */
+    stub[9] = 0x1d;
+    memcpy(stub + 20, &classify, sizeof(classify));
+    memcpy(stub + 45, &submit, sizeof(submit));
+    memcpy(stub + 59, &skip, sizeof(skip));
+    return install_jump(at, sizeof(original), stub);
+}
+
+static void configure_lantern_shadow(unsigned char *point, uint32_t flags) {
+    static const float color[] = {7.5f, 7.2894f, 4.9725f};
+    static const float radius_and_intensity[] = {4.5f, 0.60f};
+    static const float shadow_clip[] = {0.0f, 0.0f};
+    static const float shadow_fade[] = {16.0f, 24.0f};
+    flags |= UINT32_C(0x203);
+    memcpy(point + 0x10, color, sizeof(color));
+    memcpy(point + 0x30, radius_and_intensity, sizeof(radius_and_intensity));
+    memcpy(point + 0x3c, &flags, sizeof(flags));
+    memcpy(point + 0x44, shadow_clip, sizeof(shadow_clip));
+    memcpy(point + 0x54, shadow_fade, sizeof(shadow_fade));
+}
+
+/* Exterior emitter positions measured in the nighttime escape scene. */
+static const float escape_barrel_emitters[][3] = {
+    {-300.644f, 0.093f, 270.697f},
+    {-299.792f, 0.093f, 263.561f},
+    {-273.310f, 0.207f, 271.983f},
+    {-253.963f, 0.201f, 279.681f},
+};
+
+static int is_escape_barrel_emitter(const float origin[4]) {
+    for (unsigned i = 0; i < sizeof(escape_barrel_emitters) / sizeof(*escape_barrel_emitters); ++i) {
+        const float *known = escape_barrel_emitters[i];
+        if (fabsf(origin[0] - known[0]) < 0.03f && fabsf(origin[1] - known[1]) < 0.03f &&
+            fabsf(origin[2] - known[2]) < 0.03f) return 1;
+    }
+    return 0;
+}
+
+/* Gather live barrel emitters while the scene builds its light list.
+ * Keep nearby emitters across camera turns, even when the game's smaller
+ * authored volume temporarily stops contributing to the view. */
+static _Thread_local struct {
+    float positions[64][3];
+    unsigned count;
+} nearby_barrels;
+
+static float light_distance_squared(const float a[3], const float b[3]) {
+    const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+    return dx * dx + dy * dy + dz * dz;
+}
+
+static int register_barrel_for_view(const float origin[4]) {
+    if (!anchor_views_installed) return 0;
+    if (!trace_dynamic_barrels_only && is_escape_barrel_emitter(origin)) return 1;
+    for (unsigned i = 0; i < nearby_barrels.count; ++i) {
+        if (light_distance_squared(nearby_barrels.positions[i], origin) < 0.03f * 0.03f) return 1;
+    }
+    if (nearby_barrels.count == sizeof(nearby_barrels.positions) / sizeof(*nearby_barrels.positions)) {
+        return 0;
+    }
+    memcpy(nearby_barrels.positions[nearby_barrels.count++], origin, 3 * sizeof(float));
+    return 1;
+}
+
+static ABI void submit_fire_point_light(void *lights, void *view, const unsigned char *point, int mask) {
+    typedef void (ABI *SubmitPointLight)(void *, void *, const unsigned char *, int);
+    SubmitPointLight submit = (SubmitPointLight)(image + 0xA638B0);
+    if (gow3gpu_pc_setting(GOW3_PC_FIRE_SHADOWS)) {
+        float color[3], radius;
+        uint32_t flags;
+        memcpy(color, point + 0x10, sizeof(color));
+        memcpy(&radius, point + 0x30, sizeof(radius));
+        memcpy(&flags, point + 0x3c, sizeof(flags));
+        const uint32_t light_type = flags & UINT32_C(0x00ffffff);
+        /* The upper flag byte can change while the same emitter stays active. */
+        /* The thrown bottle stays below a one-metre radius in the trace. Leave
+         * room for the fire pool's radius and normalized color to vary. */
+        const int molotov = light_type == 3 && radius > 1.5f && color[0] > 0.0f &&
+            fabsf(color[1] - color[0] * 0.55068f) < color[0] * 0.003f &&
+            fabsf(color[2] - color[0] * 0.3260f) < color[0] * 0.003f;
+        /* The barrel's exterior light has no blue channel. */
+        const int barrel_palette = is_barrel_palette(color);
+        const int barrel = barrel_palette && light_type == 1 && radius >= 0.8f;
+        const int barrel_fill = barrel_palette && light_type == 3 &&
+            radius >= 0.30f && radius <= 0.55f;
+        /* Tommy's Dam uses two authored palettes for the same kerosene prop. */
+        const int kerosene_lantern = light_type == 1 && radius == 2.0f &&
+            ((fabsf(color[0] - 1.3f) < 0.0001f && fabsf(color[1] - 0.8717f) < 0.0001f &&
+              fabsf(color[2] - 0.4f) < 0.0001f) ||
+             (fabsf(color[0] - 1.0f) < 0.0001f && fabsf(color[1] - 0.758f) < 0.0001f &&
+              fabsf(color[2] - 0.5f) < 0.0001f));
+        const int promote = molotov || barrel || kerosene_lantern;
+        if (trace_fire_shadow_selection && color[0] > 0.0f &&
+            color[1] > color[0] * 0.3f && color[1] < color[0] * 0.99f &&
+            color[2] < color[0] * 0.78f) {
+            float position[3];
+            memcpy(position, point, sizeof(position));
+            fprintf(stderr, "FireShadow input selected=%d flags=%08x view=%p mask=%x pos=%.3f %.3f %.3f rgb=%.6f %.6f %.6f radius=%.4f atlas=%u\n",
+                    promote, flags, view, (unsigned)mask, position[0], position[1], position[2],
+                    color[0], color[1], color[2], radius,
+                    atomic_load_explicit(&fire_shadow_atlas_assignments, memory_order_relaxed));
+        }
+        if (promote || barrel_fill) {
+            _Alignas(16) unsigned char adjusted[0xa0];
+            memcpy(adjusted, point, sizeof(adjusted));
+            if (barrel_fill) {
+                /* The unshadowed glow can wash out the exterior light's
+                 * shadows around the rim. Keep a small glow for the embers. */
+                float intensity;
+                memcpy(&intensity, point + 0x34, sizeof(intensity));
+                intensity *= 0.25f;
+                memcpy(adjusted + 0x34, &intensity, sizeof(intensity));
+                submit(lights, view, adjusted, mask);
+                return;
+            }
+            if (barrel) {
+                /* Use the barrel emitter's world position with the same
+                 * descriptor as a static oil lamp. The authored emitter's
+                 * auxiliary visibility data describes its much smaller light. */
+                float origin[4];
+                memcpy(origin, point, sizeof(origin));
+                /* These scene lights are inserted in the per-view list below. */
+                if (register_barrel_for_view(origin)) return;
+                origin[1] += 0.45f;
+                memset(adjusted, 0, sizeof(adjusted));
+                memcpy(adjusted, origin, sizeof(origin));
+                configure_lantern_shadow(adjusted, 0);
+                submit(lights, view, adjusted, mask);
+                return;
+            }
+            if (kerosene_lantern) {
+                configure_lantern_shadow(adjusted, flags);
+                submit(lights, view, adjusted, mask);
+                return;
+            }
+            /* Use a fixed view-distance fade for the shadow map. */
+            const float shadow_fade[2] = {16.0f, 24.0f};
+            memcpy(adjusted + 0x54, shadow_fade, sizeof(shadow_fade));
+            flags |= UINT32_C(0x200); /* The point-light builder's omnidirectional shadow mode. */
+            memcpy(adjusted + 0x3c, &flags, sizeof(flags));
+            submit(lights, view, adjusted, mask);
+            return;
+        }
+    }
+    submit(lights, view, point, mask);
+}
+
+static ABI void *submit_anchored_shadows_for_view(void *view) {
+    typedef void *(ABI *GetLights)(void *);
+    typedef const unsigned char *(ABI *GetView)(void *);
+    typedef void (ABI *SubmitPointLight)(void *, void *, const unsigned char *, int);
+    void *lights = ((GetLights)(image + 0xABB420))(view);
+    if (!lights || !gow3gpu_pc_setting(GOW3_PC_FIRE_SHADOWS)) {
+        nearby_barrels.count = 0;
+        return lights;
+    }
+
+    static const float placements[][3] = {
+        {-228.74730f, 10.61145f, 100.39883f},
+        {-144.90437f, 18.40289f, 14.48217f},
+        {-14.77375f, 14.00229f, 135.57812f},
+        {-14.76446f, 14.00497f, 147.36974f},
+        {-14.60017f, 14.00497f, 159.20061f},
+        {-14.13782f, 14.00100f, 108.41077f},
+        /* Tommy's Dam kerosene placements without a matching authored point light.
+         * The live emitters at the other lanterns are handled by the classifier. */
+        {-3.89210f,  6.31069f,  -4.48367f}, /* pump room, lantern 5 */
+        {-74.06360f, 4.62890f, -27.98560f}, /* turbine hall, lantern 8 */
+        {-3.99498f, 14.24042f, 103.55309f},
+        {12.35914f, 14.00100f, 97.76421f},
+        {15.77726f, 14.00562f, 102.62310f},
+        {17.22167f, 14.00562f, 100.24822f},
+        {53.16716f, 13.53120f, 231.87029f},
+    };
+    const unsigned char *camera = ((GetView)(image + 0xABB180))(view);
+    float eye[3];
+    memcpy(eye, camera + 0x230, sizeof(eye));
+    SubmitPointLight submit = (SubmitPointLight)(image + 0xA638B0);
+    /* Drop positions from streamed-out areas. A camera turn without
+     * translation keeps its nearby lights in the same list. */
+    unsigned kept = 0;
+    for (unsigned i = 0; i < nearby_barrels.count; ++i) {
+        if (light_distance_squared(nearby_barrels.positions[i], eye) < 32.0f * 32.0f) {
+            if (kept != i) memcpy(nearby_barrels.positions[kept], nearby_barrels.positions[i],
+                                  sizeof(nearby_barrels.positions[0]));
+            ++kept;
+        }
+    }
+    nearby_barrels.count = kept;
+    const struct {
+        const float (*positions)[3];
+        unsigned count;
+        float height;
+    } groups[] = {
+        {placements, sizeof(placements) / sizeof(*placements), 0.22f},
+        {escape_barrel_emitters, trace_dynamic_barrels_only ? 0 : sizeof(escape_barrel_emitters) / sizeof(*escape_barrel_emitters), 0.45f},
+        {nearby_barrels.positions, nearby_barrels.count, 0.45f},
+    };
+    for (unsigned group = 0; group < sizeof(groups) / sizeof(*groups); ++group) {
+        for (unsigned i = 0; i < groups[group].count; ++i) {
+            const float *position = groups[group].positions[i];
+            if (light_distance_squared(position, eye) >= 24.0f * 24.0f) continue;
+            _Alignas(16) unsigned char point[0xa0] = {0};
+            const float origin[] = {position[0], position[1] + groups[group].height, position[2], 1.0f};
+            memcpy(point, origin, sizeof(origin));
+            configure_lantern_shadow(point, 0);
+            uint32_t before = 0, after;
+            if (group != 0 && trace_fire_shadow_selection) memcpy(&before, lights, sizeof(before));
+            submit(lights, view, point, 0);
+            if (group != 0 && trace_fire_shadow_selection) {
+                memcpy(&after, lights, sizeof(after));
+                fprintf(stderr, "Barrel anchor %u:%u lights=%u->%u eye=%.2f %.2f %.2f\n",
+                        group, i + 1, before, after, eye[0], eye[1], eye[2]);
+            }
+        }
+    }
+    return lights;
+}
+
+static ABI void submit_workbench_spotlight(void *lights, void *view,
+                                           const unsigned char *spot, int mask) {
+    typedef void (ABI *SubmitSpotlight)(void *, void *, const unsigned char *, int);
+    SubmitSpotlight submit = (SubmitSpotlight)(image + 0xA63FF0);
+    if (gow3gpu_pc_setting(GOW3_PC_FIRE_SHADOWS)) {
+        float color[3], projector[5];
+        uint32_t flags;
+        memcpy(color, spot + 0x10, sizeof(color));
+        memcpy(projector, spot + 0x40, sizeof(projector));
+        memcpy(&flags, spot + 0x54, sizeof(flags));
+        const int workbench = (flags & UINT32_C(0x00ffffff)) == 1 &&
+            fabsf(color[0] - 7.5f) < 0.001f && fabsf(color[1] - 7.289377f) < 0.001f &&
+            fabsf(color[2] - 4.9725f) < 0.001f && fabsf(projector[0] - 1.5f) < 0.001f &&
+            fabsf(projector[3] - 1.04720f) < 0.001f && fabsf(projector[4] - 0.01745f) < 0.001f;
+        if (workbench) {
+            _Alignas(16) unsigned char adjusted[0xc0];
+            memcpy(adjusted, spot, sizeof(adjusted));
+            const float range = 2.6f;
+            const float intensity = projector[1] * 2.05f;
+            const float maximum_clip = 0.0f;
+            const float fade[] = {16.0f, 24.0f, 16.0f, 24.0f};
+            flags |= UINT32_C(0x100);
+            memcpy(adjusted + 0x40, &range, sizeof(range));
+            memcpy(adjusted + 0x44, &intensity, sizeof(intensity));
+            memcpy(adjusted + 0x54, &flags, sizeof(flags));
+            memcpy(adjusted + 0x60, &maximum_clip, sizeof(maximum_clip));
+            memcpy(adjusted + 0x6c, fade, sizeof(fade));
+            submit(lights, view, adjusted, mask);
+            return;
+        }
+    }
+    submit(lights, view, spot, mask);
+}
+
+/* The primary runtime-light slot is Joel's flashlight. The top descriptor bit is unused
+ * by the spotlight builder and tags the copy made here for the volumetric view check. */
+static const uint32_t player_spotlight_flag = UINT32_C(0x00400000);
+static const uint32_t player_volumetric_tag = UINT32_C(0x80000000);
+static uintptr_t player_volume_camera;
+
+static ABI void submit_player_spotlight(void *lights, void *view, const unsigned char *spot, int mask) {
+    typedef void (ABI *SubmitSpotlight)(void *, void *, const unsigned char *, int);
+    SubmitSpotlight submit = (SubmitSpotlight)(image + 0xA63FF0);
+    const int level = gow3gpu_pc_setting(GOW3_PC_VOLUMETRIC_FLASHLIGHT);
+    uint32_t flags;
+    float pullback, projector[5];
+    memcpy(&flags, spot + 0x54, sizeof(flags));
+    if (flags & player_spotlight_flag) {
+        uintptr_t camera = 0;
+        if (level > 0 && level <= 3 && view)
+            memcpy(&camera, (const unsigned char *)view + 0x10, sizeof(camera));
+        __atomic_store_n(&player_volume_camera, camera, __ATOMIC_RELAXED);
+    }
+    memcpy(&pullback, image + 0x181AE94, sizeof(pullback));
+    memcpy(projector, spot + 0x40, sizeof(projector));
+    if (level <= 0 || level > 3 || !(flags & player_spotlight_flag)) {
+        submit(lights, view, spot, mask);
+        return;
+    }
+    const int joel_profile =
+        projector[0] - pullback > 14.99f && projector[0] - pullback < 15.01f &&
+        projector[3] > 0.5890f && projector[3] < 0.5891f &&
+        projector[4] > 0.3926f && projector[4] < 0.3928f;
+
+    _Alignas(16) unsigned char adjusted[0xC0];
+    float origin[3], direction[3];
+    memcpy(adjusted, spot, sizeof(adjusted));
+    memcpy(origin, spot, sizeof(origin));
+    memcpy(direction, spot + 0x20, sizeof(direction));
+    /* The volume pass uses the projector apex even when its near plane is set.
+     * Put the apex at the lens and compensate the projected radius at 3 m. */
+    for (unsigned i = 0; i < 3; ++i) origin[i] += direction[i] * pullback;
+    memcpy(adjusted, origin, sizeof(origin));
+    const float range = 20.0f;
+    const float radius_scale = 1.0f + pullback / 3.0f;
+    const float angles[] = {
+        2.0f * atanf(0.41421356f * radius_scale),
+        2.0f * atanf(0.26794919f * radius_scale),
+    };
+    /* The reduced projector profile scales the angles by 0.75, the power by 0.3
+     * and the RGB passed to the volume pass by 0.05. Preserve the native ramps. */
+    if (joel_profile) {
+        float power = projector[1] / 0.3f;
+        if (power > 1.0f) power = 1.0f;
+        memcpy(adjusted + 0x44, &power, sizeof(power));
+        float color[3];
+        static const float normal_color[] = {12.75f, 12.5f, 10.0f};
+        memcpy(color, spot + 0x10, sizeof(color));
+        for (unsigned i = 0; i < 3; ++i) {
+            color[i] *= 20.0f;
+            if (color[i] > normal_color[i]) color[i] = normal_color[i];
+        }
+        memcpy(adjusted + 0x10, color, sizeof(color));
+    }
+    /* Streaming views can also use the full-angle projector at one tenth
+     * power. Match that authored profile precisely and preserve its ramps. */
+    if (fabsf(projector[0] - pullback - 20.0f) < 0.01f &&
+        fabsf(projector[3] - 0.78539816f) < 0.0001f &&
+        fabsf(projector[4] - 0.52359878f) < 0.0001f &&
+        fabsf(projector[1] - 0.1f) < 0.0001f) {
+        const float power = 1.0f;
+        memcpy(adjusted + 0x44, &power, sizeof(power));
+    }
+    memcpy(adjusted + 0x40, &range, sizeof(range));
+    memcpy(adjusted + 0x4C, angles, sizeof(angles));
+    flags |= player_volumetric_tag;
+    memcpy(adjusted + 0x54, &flags, sizeof(flags));
+    static const float densities[] = {0.0f, 0.0275f, 0.0605f, 0.11f};
+    /* Match the projected spotlight's full range and outer angle. */
+    const float cone[] = {1.0f, 1.0f, densities[level]};
+    memcpy(adjusted + 0xA0, cone, sizeof(cone));
+    submit(lights, view, adjusted, mask);
+}
+
+/* AddSpotLight gates density on the current view and multiplies it by the view's
+ * distance fade. Use the selected density directly for Joel's tagged projector. */
+static int install_player_volumetric_gate(unsigned char *stub, Segment *segments, uint64_t count) {
+    const uint64_t at = 0xA64997;
+    const uint64_t density_at = 0xA649A4, fade_at = 0xA649AC, resume_at = 0xA649B8;
+    const uint64_t threshold_at = 0x1164F8C;
+    static const unsigned char original[] = {
+        0x49,0x8b,0x4e,0x10, 0x80,0xb9,0x15,0x02,0x00,0x00,0x00, 0x74,0x08,
+        0xc5,0xfa,0x10,0x93,0xa8,0x00,0x00,0x00, /* load density */
+        0xc5,0xfa,0x10,0x1d,0xd8,0x05,0x70,0x00, /* load threshold */
+        0xc5,0xea,0x59,0xd5,                    /* multiply by fade */
+    };
+    if (!mapped(segments, count, at, sizeof(original)) ||
+        !mapped(segments, count, threshold_at, sizeof(float)) ||
+        memcmp(image + at, original, sizeof(original))) return 0;
+    static const unsigned char code[] = {
+        0x49,0x8b,0x4e,0x10,                       /* mov rcx, [r14+0x10] */
+        0xf6,0x43,0x57,0x80, 0x74,0x06,            /* test tag; jz original check */
+        0xf6,0x43,0x56,0x40, 0x75,0x25,            /* test primary slot; jnz fixed density */
+        0x80,0xb9,0x15,0x02,0x00,0x00,0x00,       /* cmp byte [rcx+0x215], 0 */
+        0x74,0x0e,                                 /* je skip density */
+        0xff,0x25,0,0,0,0, 0,0,0,0,0,0,0,0,      /* jmp to the density load */
+        0xff,0x25,0,0,0,0, 0,0,0,0,0,0,0,0,      /* jmp past the load */
+        0xc5,0xfa,0x10,0x93,0xa8,0,0,0,           /* vmovss xmm2, [rbx+0xa8] */
+        0xc5,0xfa,0x10,0x1d,0x0e,0,0,0,           /* vmovss xmm3, [rip+14] */
+        0xff,0x25,0,0,0,0, 0,0,0,0,0,0,0,0,      /* jmp past the fade */
+        0,0,0,0,                                  /* threshold */
+    };
+    const uint64_t load = (uintptr_t)(image + density_at);
+    const uint64_t fade = (uintptr_t)(image + fade_at);
+    const uint64_t resume = (uintptr_t)(image + resume_at);
+    memcpy(stub, code, sizeof(code));
+    memcpy(stub + 31, &load, sizeof(load));
+    memcpy(stub + 45, &fade, sizeof(fade));
+    memcpy(stub + 75, &resume, sizeof(resume));
+    memcpy(stub + 83, image + threshold_at, sizeof(float));
+    const uint64_t eligibility_at = 0xA649F6;
+    static const unsigned char eligibility_original[] = {0x41,0x89,0x44,0x24,0x6c};
+    if (!mapped(segments, count, eligibility_at, sizeof(eligibility_original)) ||
+        memcmp(image + eligibility_at, eligibility_original, sizeof(eligibility_original)))
+        return 0;
+    /* Keep the volume bit on the mod's tagged primary projector only. */
+    static const unsigned char eligibility_code[] = {
+        0xf6,0x43,0x57,0x80, 0x74,0x0b,
+        0xf6,0x43,0x56,0x40, 0x74,0x05,
+        0x0d,0x80,0x00,0x00,0x00,
+        0x41,0x89,0x44,0x24,0x6c,
+        0xff,0x25,0,0,0,0, 0,0,0,0,0,0,0,0,
+    };
+    unsigned char *const eligibility_stub = stub + 128;
+    const uint64_t eligibility_resume = (uintptr_t)(image + eligibility_at + sizeof(eligibility_original));
+    memcpy(eligibility_stub, eligibility_code, sizeof(eligibility_code));
+    memcpy(eligibility_stub + 28, &eligibility_resume, sizeof(eligibility_resume));
+    const uint64_t collect_at = 0xB17888;
+    static const unsigned char collect_original[] = {
+        0x80,0xb8,0x15,0x02,0x00,0x00,0x00, 0x0f,0x84,0x4e,0x58,0x00,0x00,
+    };
+    if (!mapped(segments, count, collect_at, sizeof(collect_original)) ||
+        memcmp(image + collect_at, collect_original, sizeof(collect_original)))
+        return 0;
+    /* Continue the local volume pass for the camera that submitted Joel's
+     * enabled projector. Keep the guest's native camera flag untouched. */
+    static const unsigned char collect_code[] = {
+        0x80,0xb8,0x15,0x02,0x00,0x00,0x00, 0x75,0x13,
+        0x50, 0x48,0xa1,0,0,0,0,0,0,0,0,
+        0x48,0x39,0x04,0x24, 0x58, 0x75,0x0f,
+        0x90,
+        0xff,0x25,0,0,0,0, 0,0,0,0,0,0,0,0,
+        0xff,0x25,0,0,0,0, 0,0,0,0,0,0,0,0,
+    };
+    unsigned char *const collect_stub = stub + 192;
+    const uint64_t camera_slot = (uintptr_t)&player_volume_camera;
+    const uint64_t collect_resume = (uintptr_t)(image + 0xB17895);
+    const uint64_t collect_skip = (uintptr_t)(image + 0xB1D0E3);
+    memcpy(collect_stub, collect_code, sizeof(collect_code));
+    memcpy(collect_stub + 12, &camera_slot, sizeof(camera_slot));
+    memcpy(collect_stub + 34, &collect_resume, sizeof(collect_resume));
+    memcpy(collect_stub + 48, &collect_skip, sizeof(collect_skip));
+    return install_jump(collect_at, sizeof(collect_original), collect_stub) &&
+           install_jump(at, (unsigned)(density_at - at), stub) &&
+           install_jump(eligibility_at, sizeof(eligibility_original), eligibility_stub);
+}
+
 /* A page for hook stubs within relative-jump range of the image (the image sits below 2 GiB with
  * --low-image; a page anywhere may be out of range). */
 static unsigned char *allocate_near_image(uint64_t size) {
@@ -1100,6 +1566,220 @@ static void install_stat_multipliers(Segment *segments, uint64_t count, uint64_t
     printf("Multipliers: damage %s, green/blue/gold orbs %s\n", damage ? "ready" : "unavailable",
            pickup ? "ready" : "unavailable");
 }
+/* Render settings overrides (src/runtime_render_settings.h). The Last of Us Remastered 1.11 has
+ * the DC module relocation (check "00CD", add the module's address to each word its bitmap marks)
+ * three times: inline in the module loader (0xBC6658; right after it, at 0xBC672F, the loader reads
+ * the module's entry count and entries from r8 = the module) and in two functions that return
+ * the module + 0x10 (0xBC69F0 in r14 and 0xBC7030 in r13, both leaving through
+ * `mov rax, reg; add rsp, 0x18`). Each site's first whole instructions (7 or 8 bytes, no branch
+ * lands inside them) become a jump to a stub that keeps every register, xmm0-15, the flags and
+ * the red zone, aligns the stack, calls the handler with the module + 0x10, replays them and
+ * jumps back. The handler writes nothing unless the module starts with "00CD". */
+typedef struct {
+    uint64_t offset;
+    unsigned length;                    /* bytes replaced and replayed */
+    unsigned char expected[16];         /* those, then the next instructions, checked */
+    unsigned char argument[4];          /* sets rdi to the module + 0x10 */
+} RenderSettingsSite;
+static const RenderSettingsSite render_settings_sites[] = {
+    {0xbc672f, 8, {0x4c, 0x8b, 0x65, 0xb8, 0x49, 0x63, 0x48, 0x14, 0x48, 0x85, 0xc9, 0x41, 0x89, 0x4c, 0x24, 0x30},
+     {0x49, 0x8d, 0x78, 0x10}},       /* lea rdi, [r8 + 0x10] */
+    {0xbc6adc, 7, {0x4c, 0x89, 0xf0, 0x48, 0x83, 0xc4, 0x18, 0x5b, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f},
+     {0x4c, 0x89, 0xf7, 0x90}},       /* mov rdi, r14 */
+    {0xbc7131, 7, {0x4c, 0x89, 0xe8, 0x48, 0x83, 0xc4, 0x18, 0x5b, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f},
+     {0x4c, 0x89, 0xef, 0x90}},       /* mov rdi, r13 */
+};
+static unsigned build_render_settings_stub(unsigned char *p, const RenderSettingsSite *site, uintptr_t resume,
+                                           uint64_t handler) {
+    static const unsigned char save[] = {
+        0x48, 0x8d, 0x64, 0x24, 0x80,                   /* lea rsp, [rsp - 128]: the red zone */
+        0x9c, 0x50, 0x51, 0x52, 0x56, 0x57,             /* pushfq; push rax, rcx, rdx, rsi, rdi */
+        0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, /* push r8-r11 */
+        0x53, 0x48, 0x89, 0xe3,                         /* push rbx; mov rbx, rsp */
+        0x48, 0x83, 0xe4, 0xf0,                         /* and rsp, -16 */
+        0x48, 0x81, 0xec, 0x00, 0x01, 0x00, 0x00,       /* sub rsp, 256 */
+    };
+    static const unsigned char restore[] = {
+        0x48, 0x89, 0xdc, 0x5b,                         /* mov rsp, rbx; pop rbx */
+        0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, /* pop r11-r8 */
+        0x5f, 0x5e, 0x5a, 0x59, 0x58, 0x9d,             /* pop rdi, rsi, rdx, rcx, rax; popfq */
+        0x48, 0x8d, 0xa4, 0x24, 0x80, 0x00, 0x00, 0x00, /* lea rsp, [rsp + 128] */
+    };
+    unsigned n = 0;
+    memcpy(p + n, save, sizeof(save)); n += sizeof(save);
+    for (int store = 1; store >= 0; --store) {
+        if (!store) {
+            memcpy(p + n, site->argument, sizeof(site->argument)); n += sizeof(site->argument);
+            p[n++] = 0x48; p[n++] = 0xb8;               /* mov rax, handler */
+            memcpy(p + n, &handler, 8); n += 8;
+            p[n++] = 0xff; p[n++] = 0xd0;               /* call rax */
+        }
+        for (unsigned i = 0; i < 16; ++i) {             /* movdqu [rsp + 16i], xmm_i (or back) */
+            p[n++] = 0xf3;
+            if (i >= 8) p[n++] = 0x44;
+            p[n++] = 0x0f; p[n++] = store ? 0x7f : 0x6f;
+            p[n++] = (unsigned char)(0x84 | ((i & 7) << 3)); p[n++] = 0x24;
+            const uint32_t displacement = 16 * i;
+            memcpy(p + n, &displacement, 4); n += 4;
+        }
+    }
+    memcpy(p + n, restore, sizeof(restore)); n += sizeof(restore);
+    memcpy(p + n, site->expected, site->length); n += site->length;
+    static const unsigned char jump[] = {0xff, 0x25, 0x00, 0x00, 0x00, 0x00}; /* jmp [rip+0] */
+    memcpy(p + n, jump, sizeof(jump)); n += sizeof(jump);
+    const uint64_t target = (uint64_t)resume;
+    memcpy(p + n, &target, 8); n += 8;
+    return n;
+}
+static void install_render_settings(Segment *segments, uint64_t count, uint64_t size, const char *path) {
+    enum { SITES = sizeof(render_settings_sites) / sizeof(render_settings_sites[0]), STUB = 512 };
+    const unsigned overrides = runtime_render_settings_load(path);
+    if (!overrides) {
+        printf("Render settings: no overrides in %s\n", path);
+        return;
+    }
+    /* The menu hooks (install_menu_exit, before this) may own the loader's site: their handler
+     * passes each module on (runtime_menu_exit_data_loaded), so that site is left to them. */
+    int shared[SITES] = {0};
+    for (unsigned i = 0; i < SITES; ++i) {
+        const RenderSettingsSite *site = &render_settings_sites[i];
+        const int in_image = site->offset + sizeof(site->expected) <= size &&
+                             mapped(segments, count, site->offset, sizeof(site->expected));
+        shared[i] = in_image && i == 0 && image[site->offset] == 0xe9 &&
+                    !memcmp(image + site->offset + site->length, site->expected + site->length,
+                            sizeof(site->expected) - site->length);
+        if (!shared[i] && (!in_image || memcmp(image + site->offset, site->expected, sizeof(site->expected)))) {
+            printf("Render settings: overrides unavailable (not version 1.11's DC module loader at %#" PRIx64 ")\n",
+                   site->offset);
+            return;
+        }
+    }
+    unsigned char *stubs = allocate_near_image(size);
+    if (!stubs) {
+        puts("Render settings: overrides unavailable (no stub page in range)");
+        return;
+    }
+    for (unsigned i = 0; i < SITES; ++i)
+        if (!shared[i])
+            build_render_settings_stub(stubs + i * STUB, &render_settings_sites[i],
+                                       (uintptr_t)(image + render_settings_sites[i].offset + render_settings_sites[i].length),
+                                       (uint64_t)(uintptr_t)runtime_render_settings_module);
+    protect(stubs, page_size, 5);
+    for (unsigned i = 0; i < SITES; ++i) {
+        const RenderSettingsSite *site = &render_settings_sites[i];
+        if (!shared[i] && !install_jump(site->offset, site->length, stubs + i * STUB))
+            puts("Render settings: a hook is out of range; the overrides may miss some modules");
+    }
+    printf("Render settings: %u overrides from %s (hooks in the DC module loader%s)\n", overrides, path,
+           shared[0] ? ", one shared with the menu hooks" : "");
+}
+/* Post-processing switches (src/runtime_post_effects.h): a jump at the exit of the game's
+ * animator update (0xBCCC30, the manager at 0x1A7F8A0 that animates the render settings in use
+ * toward the area's), where every path passes `mov byte [r10 + 0x6590], 0` (8 bytes, no branch
+ * into its middle), to the same kind of stub as the render settings overrides'. */
+static const RenderSettingsSite post_effects_site = {
+    0xbcd17d, 8, {0x41, 0xc6, 0x82, 0x90, 0x65, 0x00, 0x00, 0x00, 0x48, 0x81, 0xc4, 0x28, 0x01, 0x00, 0x00, 0x5b},
+    {0x90, 0x90, 0x90, 0x90}};
+static void install_post_effects(Segment *segments, uint64_t count, uint64_t size) {
+    const RenderSettingsSite *site = &post_effects_site;
+    /* The slots' base in the updater's caller chain is checked too: lea r13, [rip -> 0x1A85E50]
+     * in the code that fills them (0xBCE963). */
+    static const unsigned char slots_lea[] = {0x4c, 0x8d, 0x2d, 0xe6, 0x74, 0xeb, 0x00};
+    if (site->offset + sizeof(site->expected) > size || !mapped(segments, count, site->offset, sizeof(site->expected)) ||
+        memcmp(image + site->offset, site->expected, sizeof(site->expected)) ||
+        !mapped(segments, count, 0xbce963, sizeof(slots_lea)) || memcmp(image + 0xbce963, slots_lea, sizeof(slots_lea))) {
+        puts("Post effects: switches unavailable (not The Last of Us Remastered 1.11)");
+        return;
+    }
+    unsigned char *stub = allocate_near_image(size);
+    if (!stub) {
+        puts("Post effects: switches unavailable (no stub page in range)");
+        return;
+    }
+    build_render_settings_stub(stub, site, (uintptr_t)(image + site->offset + site->length),
+                               (uint64_t)(uintptr_t)runtime_post_effects_frame);
+    protect(stub, page_size, 5);
+    runtime_post_effects_set_image(image);
+    if (!install_jump(site->offset, site->length, stub)) {
+        runtime_post_effects_set_image(NULL);
+        puts("Post effects: switches unavailable (stub out of range)");
+        return;
+    }
+    puts("Post effects: switches ready (hook at the render settings animator update)");
+}
+/* The PC SETTINGS page scrolls (src/runtime_menu_pc.h): at 0x2F8026 the page layout (0x2F7390,
+ * every page, every frame) has the page in r8 and the list's origin y in r13d; its first
+ * instruction (`mov r15, [rbp - 0x3a0]`, 7 bytes, a jump target, nothing jumps into it) becomes a
+ * jump to a stub that keeps the registers as the render settings' stubs do, calls
+ * runtime_menu_pc_scroll(page, y) and puts the y it returns in r13d. */
+static int menu_scroll_wanted(void) {
+    const char *exit_hooks = getenv("GOW3_MENU_EXIT"), *page = getenv("GOW3_PC_MENU");
+    return !(exit_hooks && exit_hooks[0] == '0') && !(page && page[0] == '0');
+}
+static void install_menu_scroll(Segment *segments, uint64_t count, uint64_t size) {
+    static const unsigned char expected[] = {0x4c, 0x8b, 0xbd, 0x60, 0xfc, 0xff, 0xff,  /* mov r15, [rbp-0x3a0] */
+                                             0xc4, 0xc1, 0x79, 0x6e, 0xcc,              /* vmovd xmm1, r12d */
+                                             0xc4, 0xc1, 0x79, 0x6e};                   /* vmovd xmm2, r13d */
+    enum { AT = 0x2f8026, LENGTH = 7 };
+    if (AT + sizeof(expected) > size || !mapped(segments, count, AT, sizeof(expected)) ||
+        memcmp(image + AT, expected, sizeof(expected))) {
+        puts("Menu: PC SETTINGS scrolling unavailable (not update 1.11's page layout)");
+        return;
+    }
+    unsigned char *p = allocate_near_image(size);
+    if (!p) {
+        puts("Menu: PC SETTINGS scrolling unavailable (no stub page in range)");
+        return;
+    }
+    static const unsigned char save[] = {
+        0x48, 0x8d, 0x64, 0x24, 0x80,                   /* lea rsp, [rsp - 128]: the red zone */
+        0x9c, 0x50, 0x51, 0x52, 0x56, 0x57,             /* pushfq; push rax, rcx, rdx, rsi, rdi */
+        0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, /* push r8-r11 */
+        0x53, 0x48, 0x89, 0xe3,                         /* push rbx; mov rbx, rsp */
+        0x48, 0x83, 0xe4, 0xf0,                         /* and rsp, -16 */
+        0x48, 0x81, 0xec, 0x00, 0x01, 0x00, 0x00,       /* sub rsp, 256 */
+    };
+    static const unsigned char restore[] = {
+        0x48, 0x89, 0xdc, 0x5b,                         /* mov rsp, rbx; pop rbx */
+        0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, /* pop r11-r8 */
+        0x5f, 0x5e, 0x5a, 0x59, 0x58, 0x9d,             /* pop rdi, rsi, rdx, rcx, rax; popfq */
+        0x48, 0x8d, 0xa4, 0x24, 0x80, 0x00, 0x00, 0x00, /* lea rsp, [rsp + 128] */
+    };
+    unsigned n = 0;
+    memcpy(p + n, save, sizeof(save)); n += sizeof(save);
+    for (int store = 1; store >= 0; --store) {
+        if (!store) {
+            static const unsigned char arguments[] = {0x4c, 0x89, 0xc7,   /* mov rdi, r8 */
+                                                      0x44, 0x89, 0xee};  /* mov esi, r13d */
+            memcpy(p + n, arguments, sizeof(arguments)); n += sizeof(arguments);
+            p[n++] = 0x48; p[n++] = 0xb8;               /* mov rax, handler */
+            const uint64_t handler = (uint64_t)(uintptr_t)runtime_menu_pc_scroll;
+            memcpy(p + n, &handler, 8); n += 8;
+            p[n++] = 0xff; p[n++] = 0xd0;               /* call rax */
+            p[n++] = 0x41; p[n++] = 0x89; p[n++] = 0xc5; /* mov r13d, eax */
+        }
+        for (unsigned i = 0; i < 16; ++i) {             /* movdqu [rsp + 16i], xmm_i (or back) */
+            p[n++] = 0xf3;
+            if (i >= 8) p[n++] = 0x44;
+            p[n++] = 0x0f; p[n++] = store ? 0x7f : 0x6f;
+            p[n++] = (unsigned char)(0x84 | ((i & 7) << 3)); p[n++] = 0x24;
+            const uint32_t displacement = 16 * i;
+            memcpy(p + n, &displacement, 4); n += 4;
+        }
+    }
+    memcpy(p + n, restore, sizeof(restore)); n += sizeof(restore);
+    memcpy(p + n, expected, LENGTH); n += LENGTH;
+    static const unsigned char jump[] = {0xff, 0x25, 0x00, 0x00, 0x00, 0x00}; /* jmp [rip+0] */
+    memcpy(p + n, jump, sizeof(jump)); n += sizeof(jump);
+    const uint64_t resume = (uint64_t)(uintptr_t)(image + AT + LENGTH);
+    memcpy(p + n, &resume, 8);
+    protect(p, page_size, 5);
+    if (!install_jump(AT, LENGTH, p)) {
+        puts("Menu: PC SETTINGS scrolling unavailable (stub out of range)");
+        return;
+    }
+    puts("Menu: PC SETTINGS scrolls (hook in the page layout at 0x2f8026)");
+}
 /* QUIT in the lobby and the pause menu (src/menu_exit_hook.h): the menu data gets the button as it
  * loads, and the dispatcher tells the runtime when it is pressed. GOW3_MENU_EXIT=0 installs none of the menu
  * hooks (QUIT, the PC SETTINGS page, the native save list). */
@@ -1120,8 +1800,9 @@ static void install_menu_exit(Segment *segments, uint64_t count, uint64_t size) 
      * table is copied, ~14 KiB per menu data load), 32 slots of 32 KiB reused per load address
      * (src/runtime_menu_exit.c). */
     enum { CLICK_STUB = 512, TEXT_STUB = 1024, OPTION_STUB = 1536, UPDATE_STUB = 2048, COMMENTARY_STUB = 3072,
-           ARENA_PAGES = 256 };
-    uint64_t update_at = UINT64_MAX, commentary_at = UINT64_MAX;
+           SQUARE_STUB = 3328, FIRE_SHADOW_STUB = 2560, FIRE_ATLAS_STUB = 2816,
+           FLASHLIGHT_STUB = 3456, FLASHLIGHT_GATE_STUB = 3584, ARENA_PAGES = 256 };
+    uint64_t update_at = UINT64_MAX, commentary_at = UINT64_MAX, square_at = UINT64_MAX;
     unsigned char *stubs = allocate_near_image(size);
     unsigned char *arena = allocate(page_size * ARENA_PAGES);
     if (!stubs || !arena) {
@@ -1171,6 +1852,133 @@ static void install_menu_exit(Segment *segments, uint64_t count, uint64_t size) 
         } else {
             commentary_at = UINT64_MAX;
         }
+        /* The Square prompt only when the save list offers it (its Triangle one alone: delete). */
+        square_at = gow3_signature_find(image, size, &gow3_menu_footer_square);
+        if (square_at != UINT64_MAX && mapped(segments, count, square_at, GOW3_MENU_SQUARE_SITE + GOW3_MENU_SQUARE_RESUME + 8) &&
+            gow3_menu_square_site_ok(image + square_at + GOW3_MENU_SQUARE_SITE)) {
+            square_at += GOW3_MENU_SQUARE_SITE;
+            gow3_menu_build_square_stub(stubs + SQUARE_STUB, (uintptr_t)runtime_menu_saves_square_flag(), image + square_at);
+        } else {
+            square_at = UINT64_MAX;
+        }
+    }
+    static const unsigned char original_point_call[] = {0xe8, 0xc7, 0x02, 0x00, 0x00};
+    const uint64_t point_call = 0xA635E4;
+    const char *trace_selection = getenv("TLOU_TRACE_FIRE_SHADOW_SELECTION");
+    trace_fire_shadow_selection = trace_selection && strcmp(trace_selection, "1") == 0;
+    const char *dynamic_trace = getenv("TLOU_TRACE_DYNAMIC_BARRELS_ONLY");
+    trace_dynamic_barrels_only = trace_fire_shadow_selection && dynamic_trace && !strcmp(dynamic_trace, "1");
+    /* Count actual omni atlas assignments before the renderer's optional
+     * logging branch. The retail log channel is unavailable in this build. */
+    const char *trace_atlas = getenv("TLOU_TRACE_FIRE_SHADOW_ATLAS");
+    const uint64_t atlas_assign_at = 0xA90084;
+    static const unsigned char atlas_assign[] = {0x45, 0x88, 0x4f, 0x62, 0x41, 0xff, 0xc1};
+    if (trace_fire_shadow_selection && trace_atlas && !strcmp(trace_atlas, "1") &&
+        mapped(segments, count, atlas_assign_at, sizeof(atlas_assign)) &&
+        !memcmp(image + atlas_assign_at, atlas_assign, sizeof(atlas_assign))) {
+        unsigned char *stub = stubs + FIRE_ATLAS_STUB;
+        unsigned char thunk[] = {
+            0x50,                         /* push rax */
+            0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, /* movabs rax, counter */
+            0xf0, 0xff, 0x00,             /* lock inc dword ptr [rax] */
+            0x58,                         /* pop rax */
+            0x45, 0x88, 0x4f, 0x62, 0x41, 0xff, 0xc1, /* displaced assignment and increment */
+            0xe9, 0, 0, 0, 0,            /* resume the retail code */
+        };
+        const uintptr_t counter = (uintptr_t)&fire_shadow_atlas_assignments;
+        const int64_t relative = (int64_t)(uintptr_t)(image + atlas_assign_at + sizeof(atlas_assign)) -
+                                 (int64_t)(uintptr_t)(stub + sizeof(thunk));
+        if (relative >= INT32_MIN && relative <= INT32_MAX) {
+            const int32_t displacement = (int32_t)relative;
+            memcpy(thunk + 3, &counter, sizeof(counter));
+            memcpy(thunk + sizeof(thunk) - sizeof(displacement), &displacement, sizeof(displacement));
+            memcpy(stub, thunk, sizeof(thunk));
+            if (install_jump(atlas_assign_at, sizeof(atlas_assign), stub))
+                puts("FireShadow: omni atlas assignment counter installed");
+        }
+    }
+    if (options &&
+        mapped(segments, count, point_call, sizeof(original_point_call)) &&
+        mapped(segments, count, 0xA638B0, 1) &&
+        !memcmp(image + point_call, original_point_call, sizeof(original_point_call))) {
+        unsigned char *stub = stubs + FIRE_SHADOW_STUB;
+        const uint64_t target = (uintptr_t)submit_fire_point_light;
+        stub[0] = 0x48;
+        stub[1] = 0xb8;
+        memcpy(stub + 2, &target, sizeof(target));
+        stub[10] = 0xff;
+        stub[11] = 0xe0;
+        if (install_jump(point_call, sizeof(original_point_call), stub)) {
+            image[point_call] = 0xe8;
+            puts("TLOU_FIRE_SHADOWS_V6");
+        }
+    }
+
+    /* Add the oil lamps before the light-list bounds are copied. The
+     * workbench hook replaces only the authored spotlight submission. */
+    const struct {
+        uint64_t call, original;
+        uintptr_t replacement;
+    } extra_lights[] = {
+        {0xA970C6, 0xABB420, (uintptr_t)submit_anchored_shadows_for_view},
+        {0xA63897, 0xA63FF0, (uintptr_t)submit_workbench_spotlight},
+    };
+    for (unsigned i = 0; options && i < sizeof(extra_lights) / sizeof(*extra_lights); ++i) {
+        const uint64_t at = extra_lights[i].call;
+        const int32_t delta = (int32_t)((int64_t)extra_lights[i].original - (int64_t)(at + 5));
+        unsigned char expected[5] = {0xe8};
+        memcpy(expected + 1, &delta, sizeof(delta));
+        if (!mapped(segments, count, at, sizeof(expected)) ||
+            !mapped(segments, count, extra_lights[i].original, 1) ||
+            memcmp(image + at, expected, sizeof(expected))) continue;
+        unsigned char *stub = stubs + FIRE_SHADOW_STUB + 16 * (i + 1);
+        stub[0] = 0x48;
+        stub[1] = 0xb8;
+        memcpy(stub + 2, &extra_lights[i].replacement, sizeof(uintptr_t));
+        stub[10] = 0xff;
+        stub[11] = 0xe0;
+        if (install_jump(at, sizeof(expected), stub)) {
+            image[at] = 0xe8;
+            if (i == 0) anchor_views_installed = 1;
+        }
+    }
+    if (options && install_barrel_view_test(stubs + FIRE_SHADOW_STUB + 64, segments, count)) {
+        puts("TLOU_BARREL_SHADOW_VIEW_BOUNDS");
+    }
+    /* The game has several spotlight submissions with this descriptor layout.  The
+     * active one changes during streamed scenes, including the University.  Hook every
+     * compatible submission; submit_player_spotlight leaves every non-Joel projector
+     * untouched, so this widens coverage without changing other lights. */
+    static const struct {
+        uint64_t at;
+        unsigned char original[5];
+    } spotlight_calls[] = {
+        {0x32242, {0xe8,0xa9,0x1d,0xa3,0x00}},
+        {0x323FC, {0xe8,0xef,0x1b,0xa3,0x00}},
+        {0x3257F, {0xe8,0x6c,0x1a,0xa3,0x00}},
+    };
+    if (options && mapped(segments, count, 0xA63FF0, 1) &&
+        mapped(segments, count, 0x181AE94, sizeof(float))) {
+        unsigned char *stub = stubs + FLASHLIGHT_STUB;
+        const uint64_t target = (uintptr_t)submit_player_spotlight;
+        int installed = 0;
+        stub[0] = 0x48; stub[1] = 0xb8; /* movabs rax, target */
+        memcpy(stub + 2, &target, sizeof(target));
+        stub[10] = 0xff; stub[11] = 0xe0; /* jmp rax, keeping the CALL's return address */
+        for (unsigned i = 0; i < sizeof(spotlight_calls) / sizeof(spotlight_calls[0]); ++i) {
+            const uint64_t at = spotlight_calls[i].at;
+            if (mapped(segments, count, at, sizeof(spotlight_calls[i].original)) &&
+                !memcmp(image + at, spotlight_calls[i].original, sizeof(spotlight_calls[i].original)) &&
+                install_jump(at, sizeof(spotlight_calls[i].original), stub)) {
+                image[at] = 0xe8;
+                ++installed;
+            }
+        }
+        if (installed) {
+            puts("TLOU_FLASHLIGHT_MENU_V1");
+            if (install_player_volumetric_gate(stubs + FLASHLIGHT_GATE_STUB, segments, count))
+                puts("Joel flashlight: all player submissions, standard cone and selected density");
+        }
     }
     protect(stubs, page_size, 5);
     runtime_menu_exit_set_arena(arena, page_size * ARENA_PAGES);
@@ -1212,6 +2020,10 @@ static void install_menu_exit(Segment *segments, uint64_t count, uint64_t size) 
     printf("Menu: save list page %s\n", update ? "ready (opened from the menu update)" : "unavailable (menu update not found)");
     const int commentary = update && commentary_at != UINT64_MAX &&
                            install_jump(commentary_at, GOW3_MENU_COMMENTARY_LENGTH, stubs + COMMENTARY_STUB);
+    const int square = commentary && square_at != UINT64_MAX &&
+                       install_jump(square_at, GOW3_MENU_SQUARE_LENGTH, stubs + SQUARE_STUB);
+    if (square) runtime_menu_saves_set_square_hooked();
+    else if (commentary) puts("Menu: save list footer without its Triangle prompt alone (Square prompt code not found)");
     if (update && !commentary) puts("Menu: save list footer keeps the Triangle prompt (footer check not found)");
 }
 /* G3PATCH2 (patches.py): the patches' image base, then byte writes at image offsets, applied
@@ -1345,7 +2157,7 @@ int main(int argc, char **argv) {
     const char *guest_argv[17]={"/app0/eboot.bin"};
     int guest_argc=1;
     unsigned timeout_seconds = 10;
-    const char *content_profile=NULL, *app0=NULL, *user_dir=NULL, *patch_file=NULL, *red_zone_file=NULL;
+    const char *content_profile=NULL, *app0=NULL, *user_dir=NULL, *patch_file=NULL, *red_zone_file=NULL, *render_settings_file=NULL;
     const char *app0_overlays[4]; int app0_overlay_count=0;
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--cpu-only")) cpu_only = 1;
@@ -1362,6 +2174,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--user") && i+1<argc) user_dir=argv[++i];
         else if (!strcmp(argv[i], "--patches") && i+1<argc) patch_file=argv[++i];
         else if (!strcmp(argv[i], "--red-zone") && i+1<argc) red_zone_file=argv[++i];
+        else if (!strcmp(argv[i], "--render-settings") && i+1<argc) render_settings_file=argv[++i];
         else if (!strcmp(argv[i], "--timeout") && i+1<argc) timeout_seconds=(unsigned)strtoul(argv[++i],NULL,10);
         else if (!strcmp(argv[i], "--guest-path") && i+1<argc) guest_argv[0]=argv[++i];
         else if (!strcmp(argv[i], "--guest-arg") && i+1<argc) {
@@ -1371,7 +2184,7 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "Unknown option: %s\n", argv[i]); return 1; }
     }
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--check-imports] [--no-game-hooks] [--content-profile file] [--app0 dir] [--app0-overlay dir]... [--user dir] [--patches file] [--timeout seconds] [--guest-path /app0/file] [--guest-arg value]... | --vulkan-only\n", argv[0]);
+        fprintf(stderr, "Usage: %s boot.bin [--cpu-only] [--strict-imports] [--check-imports] [--no-game-hooks] [--content-profile file] [--app0 dir] [--app0-overlay dir]... [--user dir] [--patches file] [--render-settings file] [--timeout seconds] [--guest-path /app0/file] [--guest-arg value]... | --vulkan-only\n", argv[0]);
         return 1;
     }
     /* The guest code needs the PS4's instruction sets (#33, #66); GOW3_CPU_CHECK=0 skips this. */
@@ -1613,6 +2426,9 @@ int main(int argc, char **argv) {
     if (gpu_enabled) install_mouse_look(segments, ns, size);
     if (gpu_enabled) install_stick_boost(segments, ns, size);
     if (gpu_enabled) install_menu_exit(segments, ns, size);
+    if (gpu_enabled && menu_scroll_wanted()) install_menu_scroll(segments, ns, size);
+    if (render_settings_file) install_render_settings(segments, ns, size, render_settings_file);
+    if (gpu_enabled) install_post_effects(segments, ns, size);
     runtime_gamesettings_set_image(image, size);
     if (gpu_enabled && game_hooks) {
         install_orb_multiplier(segments, ns, size);

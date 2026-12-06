@@ -99,6 +99,9 @@ inline std::atomic<std::int64_t> hot_pages{0};
 inline std::atomic<std::uint64_t> images_registered{0};
 inline std::atomic<std::uint64_t> image_upload_bytes{0};
 inline std::atomic<std::uint64_t> buffer_upload_bytes{0};
+/// gow3 29 Nov 2026 (GOW3_P0_STATS=1, tlou-renderer Phase 0): interrupts delivered (Platform::IrqC::Signal)
+/// and the time spent delivering them; bytes copied into the constant ring.
+inline std::atomic<std::uint64_t> irq_signals{0}, irq_signal_ns{0}, constant_copy_bytes{0};
 inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command thread
 inline std::atomic<unsigned long> gpu_thread_id{0}; ///< Windows thread id of the GPU command thread
 inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};

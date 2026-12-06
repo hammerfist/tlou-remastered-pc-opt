@@ -38,9 +38,10 @@ jobs:
     steps:
       - name: Build tools and libraries (README, Building > Linux)
         run: |
-          pacman -Syu --noconfirm --needed git cmake ninja pkgconf python zip unzip github-cli patchelf \
+          # No ffmpeg package: the package ships a small FFmpeg of its own (tools/build_ffmpeg_min.sh).
+          pacman -Syu --noconfirm --needed git cmake ninja pkgconf python zip unzip github-cli patchelf nasm \
             vulkan-headers vulkan-icd-loader \
-            sdl3 ffmpeg fmt boost robin-map xxhash libx11 zydis glslang
+            sdl3 fmt boost robin-map xxhash libx11 zydis glslang
           # Arch has no package of the Vulkan Memory Allocator: its single header, at a release tag.
           mkdir -p /usr/local/include/vma
           curl -fsSL --retry 3 -o /usr/local/include/vma/vk_mem_alloc.h \
@@ -53,7 +54,18 @@ jobs:
           submodules: recursive
           fetch-depth: 1
 
+      - name: Build a small FFmpeg to ship
+        run: |
+          # The FFmpeg release Arch currently packages: the port builds against its API.
+          # "Version : 2:9.0-1" -> 9.0 (no epoch, no package release).
+          version=$(pacman -Si ffmpeg | sed -n 's/^Version *: *//p' | head -1 | sed 's/^[0-9]*://; s/-[^-]*$//')
+          echo "FFmpeg $version"
+          bash tools/build_ffmpeg_min.sh "$version" /opt/ffmpeg-min
+
       - name: Build the runtime
+        env:
+          PKG_CONFIG_PATH: /opt/ffmpeg-min/lib/pkgconfig
+          GOW3_PORTABLE: "1"
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           # The GPU library compiles by absolute path: keep the runner's path out of the asserts.
@@ -62,7 +74,16 @@ jobs:
           ls -la gow3_pc/out/gow3-probe
 
       - name: Package
-        run: bash tools/package_linux.sh --no-build
+        env:
+          PKG_CONFIG_PATH: /opt/ffmpeg-min/lib/pkgconfig
+        shell: bash
+        run: |
+          # On failure the log's end becomes the run's annotation (readable without signing in).
+          set -o pipefail
+          if ! bash tools/package_linux.sh --no-build 2>&1 | tee package.log; then
+            echo "::error title=Package::$(tail -40 package.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+            exit 1
+          fi
 
       - name: Check the package against the updater
         run: |
@@ -92,14 +113,35 @@ jobs:
             echo "::warning::tools/VERSION is $version, the tag is $TAG"
 
       - name: Smoke test the packaged launcher and Python
+        shell: bash
         run: |
+          # On failure the log's end becomes the run's annotation (readable without signing in).
+          cat > "$RUNNER_TEMP/smoke.sh" <<'SMOKE'
+          set -e
           cd dist/TLOU-Remastered-linux
           python/bin/python3 -c "import tkinter, PIL, ssl, sqlite3; print('python', tkinter.TkVersion, PIL.__version__)"
           PYTHONPATH=gow3_pc/out/pydeps python/bin/python3 -c "import iced_x86; print('iced_x86 ok')"
           python/bin/python3 tools/run_game.py --help > /dev/null && echo "run_game.py ok"
+          # With every library the package ships removed from the system (as on a Steam Deck,
+          # which has few of Arch's current ones), the runtime's still resolve, from
+          # gow3_pc/out/lib, and so do Python's modules (but _crypt: libcrypt.so.1, unused).
+          pacman -Rdd --noconfirm sdl3 fmt zydis xxhash
+          ldd gow3_pc/out/gow3-probe
+          missing=$( { ldd gow3_pc/out/gow3-probe gow3_pc/out/gpu/libgow3gpu.so gow3_pc/out/lib/*.so* \
+            python/bin/python3 $(ls python/lib/python3.*/lib-dynload/*.so | grep -v /_crypt); } 2>&1 | grep -B20 'not found' || true)
+          if [ -n "$missing" ]; then echo "$missing"; exit 1; fi
+          python/bin/python3 -c "import tkinter, PIL.Image, ssl, sqlite3, ctypes, zlib; print('python modules ok')"
+          echo "runtime libraries ok"
+          SMOKE
+          set -o pipefail
+          if ! bash "$RUNNER_TEMP/smoke.sh" 2>&1 | tee smoke.log; then
+            echo "::error title=Smoke test::$(tail -40 smoke.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+            exit 1
+          fi
 
       - name: Keep a test build as the run's artifact
-        if: github.event_name == 'push'
+        # Also after a failed smoke test: the test build can still be tried by hand.
+        if: ${{ !cancelled() && github.event_name == 'push' && hashFiles('dist/TLOU-Remastered-linux.zip') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: TLOU-Remastered-linux

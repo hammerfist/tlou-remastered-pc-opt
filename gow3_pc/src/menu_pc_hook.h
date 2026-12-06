@@ -50,6 +50,9 @@
  * button, and its question (a text the text hook answers). */
 #define GOW3_MENU_SAVES_OVERWRITE_YES 0x3c9e51b7u
 #define GOW3_MENU_SAVES_OVERWRITE_TEXT 0x3c9e51b8u
+/* Deleting a save (Triangle) asks there too: its Yes button and its question. */
+#define GOW3_MENU_SAVES_DELETE_YES 0x3c9e51b9u
+#define GOW3_MENU_SAVES_DELETE_TEXT 0x3c9e51bau
 /* That Yes/No page (its hash on the page stack). */
 #define GOW3_MENU_CONFIRM_PAGE 0x960d2b9du
 /* Option sids (+0x34 of a toggle or slider), not texts; the save list's is the last one. */
@@ -339,30 +342,74 @@ enum { GOW3_MENU_UPDATE_LENGTH = 6 };
 
 /* The footer (update 1.11: 0x2fa5a0) draws, for the page flag 0x10000000, the cinematics' two
  * prompts: Square SUBTITLES ON/OFF, then Triangle COMMENTARY ON/OFF unless a check jumps past it
- * (the je at +0x16 of this signature). The save list uses only the first (its "CONTINUE WITHOUT
- * SAVING"): the je goes to a stub that also jumps past the second while *flag is set. */
+ * (the je at +0x16 of this signature). The save list uses them for its own (the text hook answers
+ * their texts): Square "CONTINUE WITHOUT SAVING", Triangle "DELETE". Two stubs pick which show. */
 static const Gow3Signature gow3_menu_footer_commentary = {
     "48 8d 0d ?? ?? ?? ?? 8b 85 e8 fd ff ff 44 8a ad ff fc ff ff 3b 01 0f 84 ?? ?? ?? ?? "
     "48 8d 05 ?? ?? ?? ?? 48 8b 00 80 b8 e4 33 00 00 00", 0};
 enum { GOW3_MENU_COMMENTARY_SKIP = 0x16, GOW3_MENU_COMMENTARY_LENGTH = 6 };
-/* The stub for the je at site (its 6 bytes as they were): its own jump when taken, else past the
- * prompt while *flag != 0, else on after the je. 47 bytes. */
-static inline unsigned gow3_menu_build_commentary_stub(unsigned char *out, uintptr_t flag, const unsigned char *site) {
+/* *mode for the Triangle prompt: the game's check, shown, or skipped. */
+enum { GOW3_MENU_PROMPT_GAME = 0, GOW3_MENU_PROMPT_SHOW = 1, GOW3_MENU_PROMPT_SKIP = 2 };
+static const unsigned char gow3_menu_abs_jump[] = {0xff, 0x25, 0x00, 0x00, 0x00, 0x00}; /* jmp [rip] */
+/* `push rax; mov rax, mode; cmp dword [rax], value; pop rax` (15 bytes; pop keeps the flags). */
+static inline unsigned gow3_menu_emit_mode_test(unsigned char *out, uintptr_t mode, unsigned char value) {
+    unsigned k = 0;
+    out[k++] = 0x50;
+    out[k++] = 0x48; out[k++] = 0xb8; memcpy(out + k, &mode, 8); k += 8;
+    out[k++] = 0x83; out[k++] = 0x38; out[k++] = value;
+    out[k++] = 0x58;
+    return k;
+}
+/* The stub for that je (its 6 bytes as they were): GAME takes the je as the game would; SHOW goes
+ * on to the prompt, SKIP past it, whatever the check said. 68 bytes. */
+static inline unsigned gow3_menu_build_commentary_stub(unsigned char *out, uintptr_t mode, const unsigned char *site) {
     int32_t relative;
     memcpy(&relative, site + 2, 4);
     const uint64_t next = (uint64_t)(uintptr_t)site + GOW3_MENU_COMMENTARY_LENGTH, skip = next + (uint64_t)(int64_t)relative;
+    enum { TAKEN = 21, NEXT = 40, SKIP = 54 };
     unsigned k = 0;
-    out[k++] = 0x74; out[k++] = 31;                                        /* je skip */
-    out[k++] = 0x50;                                                       /* push rax */
-    out[k++] = 0x48; out[k++] = 0xb8; memcpy(out + k, &flag, 8); k += 8;  /* mov rax, flag */
-    out[k++] = 0x83; out[k++] = 0x38; out[k++] = 0x00;                     /* cmp dword [rax], 0 */
-    out[k++] = 0x58;                                                       /* pop rax */
-    out[k++] = 0x75; out[k++] = 14;                                        /* jne skip */
-    static const unsigned char jump[] = {0xff, 0x25, 0x00, 0x00, 0x00, 0x00};
-    memcpy(out + k, jump, sizeof(jump)); k += sizeof(jump);               /* jmp [next] */
-    memcpy(out + k, &next, 8); k += 8;
-    memcpy(out + k, jump, sizeof(jump)); k += sizeof(jump);               /* skip: jmp [skip] */
-    memcpy(out + k, &skip, 8); k += 8;
+    out[k++] = 0x74; out[k++] = TAKEN - 2;                                 /* je taken */
+    k += gow3_menu_emit_mode_test(out + k, mode, GOW3_MENU_PROMPT_SKIP);   /* not taken: */
+    out[k++] = 0x74; out[k] = (unsigned char)(SKIP - (k + 1)); ++k;        /*   SKIP: je skip */
+    out[k++] = 0xeb; out[k] = (unsigned char)(NEXT - (k + 1)); ++k;        /*   else jmp next */
+    k += gow3_menu_emit_mode_test(out + k, mode, GOW3_MENU_PROMPT_SHOW);   /* taken: */
+    out[k++] = 0x74; out[k] = (unsigned char)(NEXT - (k + 1)); ++k;        /*   SHOW: je next */
+    out[k++] = 0xeb; out[k] = (unsigned char)(SKIP - (k + 1)); ++k;        /*   else jmp skip */
+    memcpy(out + k, gow3_menu_abs_jump, 6); k += 6; memcpy(out + k, &next, 8); k += 8; /* next */
+    memcpy(out + k, gow3_menu_abs_jump, 6); k += 6; memcpy(out + k, &skip, 8); k += 8; /* skip */
+    return k;
+}
+
+/* The Square prompt's start: after `test ebx, ebx; je` (the page flag), `lea rbx, [rip + X]` (7
+ * bytes, +0xf of this signature) begins it; its end puts the next prompt's position in place and
+ * reads the commentary state with `lea rdi, [rbp - 0x218]; call` (+0x17e and +0x19d from the lea).
+ * The lea goes to a stub that jumps past the prompt while *hide is set (r13b kept where the prompt
+ * would have kept it, [rbp - 0x301]). */
+static const Gow3Signature gow3_menu_footer_square = {
+    "44 22 ad fe fc ff ff 85 db 0f 84 ?? ?? ?? ?? 48 8d 1d ?? ?? ?? ?? 83 bb 40 01 00 00 00", 0};
+enum { GOW3_MENU_SQUARE_SITE = 0xf, GOW3_MENU_SQUARE_LENGTH = 7, GOW3_MENU_SQUARE_LEA_RDI = 0x17e,
+       GOW3_MENU_SQUARE_RESUME = 0x19d };
+static inline int gow3_menu_square_site_ok(const unsigned char *site) {
+    static const unsigned char lea_rdi[] = {0x48, 0x8d, 0xbd, 0xe8, 0xfd, 0xff, 0xff};
+    return site[0] == 0x48 && site[1] == 0x8d && site[2] == 0x1d &&
+           !memcmp(site + GOW3_MENU_SQUARE_LEA_RDI, lea_rdi, sizeof(lea_rdi)) && site[GOW3_MENU_SQUARE_RESUME] == 0xe8;
+}
+/* 69 bytes. */
+static inline unsigned gow3_menu_build_square_stub(unsigned char *out, uintptr_t hide, const unsigned char *site) {
+    int32_t relative;
+    memcpy(&relative, site + 3, 4);
+    const uint64_t target = (uint64_t)(uintptr_t)site + GOW3_MENU_SQUARE_LENGTH + (uint64_t)(int64_t)relative;
+    const uint64_t next = (uint64_t)(uintptr_t)site + GOW3_MENU_SQUARE_LENGTH;
+    const uint64_t resume = (uint64_t)(uintptr_t)site + GOW3_MENU_SQUARE_RESUME;
+    enum { HIDE = 41 };
+    unsigned k = gow3_menu_emit_mode_test(out, hide, 0);
+    out[k++] = 0x75; out[k] = (unsigned char)(HIDE - (k + 1)); ++k;        /* jne hide */
+    out[k++] = 0x48; out[k++] = 0xbb; memcpy(out + k, &target, 8); k += 8; /* mov rbx, X (the lea) */
+    memcpy(out + k, gow3_menu_abs_jump, 6); k += 6; memcpy(out + k, &next, 8); k += 8;
+    static const unsigned char keep[] = {0x44, 0x88, 0xad, 0xff, 0xfc, 0xff, 0xff,  /* hide: mov [rbp-0x301], r13b */
+                                         0x48, 0x8d, 0xbd, 0xe8, 0xfd, 0xff, 0xff}; /* lea rdi, [rbp-0x218] */
+    memcpy(out + k, keep, sizeof(keep)); k += sizeof(keep);
+    memcpy(out + k, gow3_menu_abs_jump, 6); k += 6; memcpy(out + k, &resume, 8); k += 8;
     return k;
 }
 

@@ -1,0 +1,202 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "The Last of Us Remastered",
+  "repo": "ravencaio/tlou-remastered-pc",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your decrypted PS4 game folder of The Last of Us Remastered, USA release (CUSA00552): the folder with eboot.bin.",
+      "formats": [{ "type": "folder" }],
+      "check": { "file": "eboot.bin", "ids": ["CUSA00552"] }
+    },
+    {
+      "id": "update",
+      "label": "Your update 1.11 folder (CUSA00552-patch): the folder with eboot.bin. Skip it if you merged the update into the game folder.",
+      "role": "update",
+      "optional": true,
+      "formats": [{ "type": "folder" }],
+      "check": { "file": "eboot.bin", "ids": ["CUSA00552"] }
+    }
+  ],
+  "start": {
+    "program": ["TLOU Game.exe", "TLOU-Game"],
+    "args": ["--game={input:game}"],
+    "env": { "TLOU_UPDATE": "{input:update}" }
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/tlou-user/tlou.ini" }],
+      "new": { "display_mode": "borderless", "vsync": "0" }
+    }
+  ],
+  "saves": [
+    "{data}/tlou-user/savedata",
+    "{data}/tlou-user/trophy",
+    "{data}/tlou-user/tlou.ini",
+    "{data}/tlou-user/launcher.json"
+  ],
+  "folders": {
+    "saves": [{ "path": "{data}/tlou-user/savedata" }],
+    "logs": [{ "path": "{data}/tlou" }],
+    "cache": [{ "path": "{data}/tlou-user/cache" }]
+  },
+  "actions": [
+    { "id": "open-logs", "label": "Open Logs", "open": "logs" },
+    { "id": "open-saves", "label": "Open Saves", "open": "saves" },
+    {
+      "id": "clear-shaders",
+      "label": "Clear Shader Cache",
+      "help": "The shaders compile again on the next start, with some stutter until they are cached.",
+      "clear": "cache/CUSA00552"
+    }
+  ],
+  "exit_codes": {
+    "2": "The game is already running. Close it before starting another one."
+  },
+  "system": {
+    "windows": { "version": "10", "graphics": { "vulkan": "1.3" } },
+    "linux": { "graphics": { "vulkan": "1.3" } }
+  },
+  "settings": [
+    {
+      "id": "display_mode",
+      "label": "Display Mode",
+      "group": "Display",
+      "choices": [
+        { "label": "Borderless", "set": { "display_mode": "borderless" } },
+        { "label": "Fullscreen", "set": { "display_mode": "fullscreen" } },
+        { "label": "Windowed", "set": { "display_mode": "windowed" } }
+      ],
+      "defaults": { "display_mode": "windowed" }
+    },
+    {
+      "id": "output_res",
+      "label": "Resolution",
+      "help": "The size the game draws at. 1920x1080 is the PS4's own.",
+      "group": "Display",
+      "choices": [
+        { "label": "1280x720", "set": { "output_res": "1280x720" } },
+        { "label": "1600x900", "set": { "output_res": "1600x900" } },
+        { "label": "1920x1080", "set": { "output_res": "1920x1080" } },
+        { "label": "1920x1200", "set": { "output_res": "1920x1200" } },
+        { "label": "2560x1080 (21:9)", "set": { "output_res": "2560x1080" } },
+        { "label": "2560x1440", "set": { "output_res": "2560x1440" } },
+        { "label": "3440x1440 (21:9)", "set": { "output_res": "3440x1440" } },
+        { "label": "3840x2160", "set": { "output_res": "3840x2160" } }
+      ],
+      "defaults": { "output_res": "1920x1080" }
+    },
+    {
+      "id": "fps_limit",
+      "label": "Frame Rate Limit",
+      "help": "If the frame rate swings, 30 FPS makes motion more even.",
+      "group": "Display",
+      "choices": [
+        { "label": "30 FPS", "set": { "fps_limit": "30" } },
+        { "label": "40 FPS", "set": { "fps_limit": "40" } },
+        { "label": "45 FPS", "set": { "fps_limit": "45" } },
+        { "label": "50 FPS", "set": { "fps_limit": "50" } },
+        { "label": "55 FPS", "set": { "fps_limit": "55" } },
+        { "label": "60 FPS", "set": { "fps_limit": "60" } },
+        { "label": "75 FPS", "set": { "fps_limit": "75" } },
+        { "label": "90 FPS", "set": { "fps_limit": "90" } },
+        { "label": "100 FPS", "set": { "fps_limit": "100" } },
+        { "label": "120 FPS", "set": { "fps_limit": "120" } }
+      ],
+      "defaults": { "fps_limit": "60" }
+    },
+    {
+      "id": "vsync",
+      "label": "V-Sync",
+      "help": "Syncs to the monitor's refresh rate: no tearing, slightly more input delay.",
+      "group": "Display",
+      "choices": [
+        { "label": "Off", "set": { "vsync": "0" } },
+        { "label": "On", "set": { "vsync": "1" } }
+      ],
+      "defaults": { "vsync": "1" }
+    },
+    {
+      "id": "upscaler",
+      "label": "Upscaling",
+      "help": "Draws the scene smaller and scales it to the screen. DLSS needs an NVIDIA RTX card; XeSS and DLSS ship in the Windows package only.",
+      "group": "Image Quality",
+      "choices": [
+        { "label": "Off", "set": { "upscaler": "off" } },
+        { "label": "FSR 3", "set": { "upscaler": "fsr3" } },
+        { "label": "TAA", "set": { "upscaler": "taa" } },
+        { "label": "DLSS", "set": { "upscaler": "dlss" } },
+        { "label": "XeSS", "set": { "upscaler": "xess" } }
+      ],
+      "defaults": { "upscaler": "off" }
+    },
+    {
+      "id": "preset",
+      "label": "Upscaling Quality",
+      "help": "How much smaller the scene is drawn. Native keeps the full size and only smooths edges.",
+      "group": "Image Quality",
+      "choices": [
+        { "label": "Native", "set": { "preset": "0" } },
+        { "label": "Quality", "set": { "preset": "1" } },
+        { "label": "Balanced", "set": { "preset": "2" } },
+        { "label": "Performance", "set": { "preset": "3" } },
+        { "label": "Ultra Performance", "set": { "preset": "4" } }
+      ],
+      "defaults": { "preset": "0" }
+    },
+    {
+      "id": "anisotropic_filter",
+      "label": "Texture Filtering",
+      "help": "Sharper textures on surfaces seen at an angle.",
+      "group": "Image Quality",
+      "choices": [
+        { "label": "Game's own", "set": { "anisotropic_filter": "0" } },
+        { "label": "2x", "set": { "anisotropic_filter": "2" } },
+        { "label": "4x", "set": { "anisotropic_filter": "4" } },
+        { "label": "8x", "set": { "anisotropic_filter": "8" } },
+        { "label": "16x", "set": { "anisotropic_filter": "16" } }
+      ],
+      "defaults": { "anisotropic_filter": "0" }
+    },
+    {
+      "id": "show_fps",
+      "label": "Show FPS",
+      "group": "Image Quality",
+      "choices": [
+        { "label": "Off", "set": { "show_fps": "0" } },
+        { "label": "On", "set": { "show_fps": "1" } }
+      ],
+      "defaults": { "show_fps": "0" }
+    },
+    {
+      "id": "mouse_sens",
+      "label": "Mouse Sensitivity",
+      "group": "Controls",
+      "slider": { "key": "mouse_sens", "min": 0.1, "max": 5, "step": 0.05, "format": "%.2f" },
+      "defaults": { "mouse_sens": "1.00" }
+    },
+    {
+      "id": "mouse_invert",
+      "label": "Invert Mouse Up/Down",
+      "group": "Controls",
+      "choices": [
+        { "label": "Off", "set": { "mouse_invert": "0" } },
+        { "label": "On", "set": { "mouse_invert": "1" } }
+      ],
+      "defaults": { "mouse_invert": "0" }
+    },
+    {
+      "id": "vibration",
+      "label": "Controller Vibration",
+      "group": "Controls",
+      "choices": [
+        { "label": "On", "set": { "vibration": "1" } },
+        { "label": "Off", "set": { "vibration": "0" } }
+      ],
+      "defaults": { "vibration": "1" }
+    }
+  ]
+}

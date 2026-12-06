@@ -459,7 +459,8 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE,
         vk::PhysicalDevicePipelineBinaryFeaturesKHR,
         vk::PhysicalDeviceMaintenance5FeaturesKHR, vk::PhysicalDeviceMemoryPriorityFeaturesEXT,
-        vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>();
+        vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT,
+        vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesEXT>();
     features = feature_chain.get().features;
 
     const vk::StructureChain properties_chain = physical_device.getProperties2<
@@ -594,6 +595,12 @@ bool Instance::CreateDevice() {
             pageable_device_memory =
                 memory_priority && add_extension(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
         }
+        // gow3 28 Nov 2026: the launcher's VSync choice "FIFO Latest Ready"
+        // (vk_swapchain.cpp FindPresentMode); without the extension it falls back to FIFO.
+        fifo_latest_ready =
+            feature_chain.get<vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesEXT>()
+                .presentModeFifoLatestReady &&
+            add_extension(VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
         std::printf("GPU: pageable video memory %s\n",
                     pageable_device_memory
                         ? "on (when the card is full, the driver moves memory to system RAM)"
@@ -1033,6 +1040,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT{
             .pageableDeviceLocalMemory = true,
         },
+        vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesEXT{
+            .presentModeFifoLatestReady = true,
+        },
     };
 
     if (!custom_border_color) {
@@ -1107,6 +1117,9 @@ bool Instance::CreateDevice() {
     }
     if (!pageable_device_memory) {
         device_chain.unlink<vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>();
+    }
+    if (!fifo_latest_ready) {
+        device_chain.unlink<vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesEXT>();
     }
 
     // gow3 20 Nov 2026: XeSS's device features (xessVKGetRequiredDeviceFeatures) are patched

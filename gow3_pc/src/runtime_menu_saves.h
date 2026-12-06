@@ -27,12 +27,24 @@ int runtime_menu_saves_open(int type, int count, int new_first, const char *cons
  * answered "cancelled" (the game then asks whether to start without saving). */
 int runtime_menu_saves_take_choice(void);
 #define GOW3_MENU_SAVES_NO_SAVE (-2)
+/* A save was deleted on the page: the dialog the button opens again shows the list again. */
+#define GOW3_MENU_SAVES_REFRESH (-3)
 /* 1 while the page offers to go on without saving (the save list of a new game or a chapter,
  * from the difficulty choice): the footer's Square prompt, from the text hook. */
 int runtime_menu_saves_no_save_offered(void);
-/* Nonzero while that footer shows: the footer's Triangle prompt (COMMENTARY ON/OFF, drawn with
- * the Square one) is skipped (src/menu_pc_hook.h's stub reads it). */
+/* The footer's Triangle prompt (COMMENTARY ON/OFF, drawn with the Square one): GOW3_MENU_PROMPT_*
+ * for src/menu_pc_hook.h's stub (shown on our page while the row can be deleted, else skipped;
+ * elsewhere the game's own check). */
 const int *runtime_menu_saves_commentary_flag(void);
+/* The footer's Square prompt: nonzero while our page is on top without no_save (its stub skips
+ * it); the stub is in. */
+const int *runtime_menu_saves_square_flag(void);
+void runtime_menu_saves_set_square_hooked(void);
+/* 1 while the shown row is a save that Triangle deletes: the footer's Triangle prompt says so. */
+int runtime_menu_saves_delete_offered(void);
+/* runtime_services.c: deletes the save of the page's row `row` (moved to savedata-deleted); 0
+ * when done. */
+int runtime_save_page_delete(int row);
 /* From the dispatcher hook: the button pressed last (the one a dialog comes from, pressed again
  * once a row is chosen). */
 void runtime_menu_saves_note_button(uint32_t hash);

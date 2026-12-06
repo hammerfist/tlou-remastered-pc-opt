@@ -1039,6 +1039,11 @@ Id ImageType(EmitContext& ctx, const ImageResource& desc, Id sampled_type) {
     const auto format = desc.is_atomic ? GetFormat(image) : spv::ImageFormat::Unknown;
     const auto type = image.GetViewType(desc.is_array);
     const u32 sampled = desc.is_written ? 2 : 1;
+    if (SampledAsCube(image, desc)) {
+        // Depth (the T#'s) is the number of cubes less one.
+        return ctx.TypeImage(sampled_type, spv::Dim::Cube, false, image.depth > 0, false, sampled,
+                             format);
+    }
     switch (type) {
     case AmdGpu::ImageType::Color1D:
         return ctx.TypeImage(sampled_type, spv::Dim::Dim1D, false, false, false, sampled, format);
@@ -1089,10 +1094,16 @@ void EmitContext::DefineImagesAndSamplers() {
             .view_type = sharp.GetViewType(image_desc.is_array),
             .is_integer = is_integer,
             .is_storage = is_storage,
+            .is_cube = sharp.IsCube(),
+            .cube_view = SampledAsCube(sharp, image_desc),
+            .cube_array = SampledAsCube(sharp, image_desc) && sharp.depth > 0,
             .mip_fallback_mode = mip_fallback_mode,
             .num_bindings = num_bindings,
         });
         interfaces.push_back(id);
+        if (images.back().cube_array) {
+            AddCapability(spv::Capability::SampledCubeArray);
+        }
     }
     if (std::ranges::any_of(info.images,
                             [](const ImageResource& image) { return image.is_atomic; })) {

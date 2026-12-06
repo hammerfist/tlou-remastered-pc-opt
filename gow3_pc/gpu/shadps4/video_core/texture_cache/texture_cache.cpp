@@ -34,6 +34,30 @@ extern "C" volatile unsigned long long runtime_video_frame_lo, runtime_video_fra
 
 namespace VideoCore {
 
+// gow3 28 Nov 2026 diagnostics (GOW3_TRACE_IMAGE=<hex guest address>): the texture cache's events
+// for images at that address (registered, unregistered, re-created for a depth overlap, uploaded
+// from guest memory), with a frame count, at most 4,000 lines. The Last of Us' point light
+// shadow array (0x103db20000) changes layer count as lights come and go.
+static void TraceCacheImage(const Image& image, const char* what, const char* detail = "") {
+    static const VAddr address = [] {
+        const char* env = std::getenv("GOW3_TRACE_IMAGE");
+        return env ? VAddr(std::strtoull(env, nullptr, 16)) : VAddr(0);
+    }();
+    if (!address || image.info.guest_address != address) {
+        return;
+    }
+    static std::atomic<u32> lines{0};
+    if (lines.fetch_add(1, std::memory_order_relaxed) >= 4000) {
+        return;
+    }
+    std::printf("Trace cache image: frame %llu %s %s %ux%u layers %u levels %u size %#llx flags %#x%s\n",
+                (unsigned long long)Gow3Stats::gpu_frames.load(std::memory_order_relaxed), what,
+                vk::to_string(image.info.pixel_format).c_str(), image.info.size.width,
+                image.info.size.height, image.info.resources.layers, image.info.resources.levels,
+                (unsigned long long)image.info.guest_size, u32(image.flags), detail);
+    std::fflush(stdout);
+}
+
 static constexpr u64 PageShift = 12;
 static constexpr u64 NumFramesBeforeRemoval = 32;
 
@@ -736,10 +760,40 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
         new_image.flags &= ~ImageFlagBits::Dirty;
         // When creating a depth buffer through overlap resolution don't clear it on first use.
         new_image.info.meta_info.htile_clear_mask = 0;
+        TraceCacheImage(old_image, "depth overlap: re-created from");
+        TraceCacheImage(new_image, "depth overlap: re-created as");
         runtime.CopyColorAndDepth(&old_image, &new_image);
+
+        // gow3 28 Nov 2026: the HTILE's pending clears (one bit per slice, set by the game's
+        // HTILE fill, used at the slice's next depth target bind) belong to the depth surface,
+        // not to this host image. Freeing the old image erased them, and the new one started with
+        // none: The Last of Us draws its point light shadow array face by face, and the array is
+        // re-created as it grows, then for sampling (D32_SFLOAT) and back (D32_SFLOAT_S8_UINT).
+        // When the array changed size (a flickering light coming and going: 512x512 x 18 layers
+        // <-> 1024x1024 x 12), the faces after a re-creation were drawn over old or uninitialized
+        // depth for a frame or two, and a wall lamp's light went dark in the Quarantine Zone.
+        // GOW3_KEEP_HTILE_CLEARS=0: dropped as before.
+        static const bool keep_clears = [] {
+            const char* env = std::getenv("GOW3_KEEP_HTILE_CLEARS");
+            return !(env && env[0] == '0');
+        }();
+        const VAddr htile_addr = old_image.info.meta_info.htile_addr;
+        std::optional<MetaDataInfo> htile_meta;
+        if (keep_clears && htile_addr) {
+            if (const auto it = surface_metas.find(htile_addr); it != surface_metas.end()) {
+                htile_meta = it->second;
+            }
+        }
 
         // Free the cache image.
         FreeImage(cache_image_id);
+        if (htile_meta) {
+            surface_metas[htile_addr] = *htile_meta;
+            auto& kept = slot_images[new_image_id];
+            if (!kept.info.meta_info.htile_addr) {
+                kept.info.meta_info.htile_addr = htile_addr;
+            }
+        }
         return new_image_id;
     }
 
@@ -1057,6 +1111,7 @@ bool TextureCache::GrowDepthLayers(ImageId image_id, const ImageInfo& grown) {
                                      static_cast<u32>(grown.tile_mode)}];
     seen = std::max(seen, grown.resources.layers);
     g_depth_layers_grown.fetch_add(1, std::memory_order_relaxed);
+    TraceCacheImage(image, "grown in place");
     return true;
 }
 
@@ -1589,6 +1644,8 @@ void TextureCache::RefreshImage(Image& image) {
         copy.bufferOffset += offset;
     }
 
+    TraceCacheImage(image, "uploaded from guest memory",
+                    is_gpu_modified ? (is_gpu_dirty ? " (GPU modified, GPU dirty)" : " (GPU modified, memory changed)") : "");
     runtime.UploadImage(&image, buffer, image_copies);
 }
 
@@ -1636,6 +1693,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
                "Trying to register an already registered image");
     image.flags |= ImageFlagBits::Registered;
     ++registry_generation;
+    TraceCacheImage(image, "registered");
     total_used_memory += Common::AlignUp(image.MemoryBytes(), 1024);
     Gow3Stats::image_bytes += Common::AlignUp(image.MemoryBytes(), 1024);
     ++Gow3Stats::images_live;
@@ -1668,6 +1726,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
 }
 
 void TextureCache::UnregisterImage(ImageId image_id) {
+    TraceCacheImage(slot_images[image_id], "unregistered");
     Image& image = slot_images[image_id];
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already unregistered image");

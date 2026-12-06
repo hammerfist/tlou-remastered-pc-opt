@@ -327,6 +327,9 @@ public:
         AmdGpu::ImageType view_type;
         bool is_integer = false;
         bool is_storage = false;
+        bool is_cube = false;   ///< a cube map, read as a 2D array of its faces
+        bool cube_view = false; ///< a cube map read through a cube view (SampledAsCube)
+        bool cube_array = false; ///< several cubes (a cube array view)
         MipStorageFallbackMode mip_fallback_mode{};
         u32 num_bindings = 1; ///< array length with MipStorageFallbackMode::DynamicIndex
     };

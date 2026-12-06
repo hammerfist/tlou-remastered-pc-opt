@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <string>
 #include <cstdlib>
@@ -276,6 +277,7 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
         Gow3Copy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
             signal();
             done->fetch_add(1, std::memory_order_release);
+            WakeOrderWaiters();
         });
     });
     KickRecording(true);
@@ -325,6 +327,75 @@ static void NoteOrderWait(int kind, std::chrono::steady_clock::time_point start)
     waits.clear();
 }
 
+// gow3 5 Dec 2026 (an idea from the REDUX fork, GOW3_ORDER_WAIT_BLOCK): the ordering waits
+// below were yield loops. In Pittsburgh (save 7) on 12 hardware threads they wait 2.6 us on
+// average, 18 ms a second; held to 4 cores (affinity 0x55) 23 us, 72 ms a second, most of it the
+// GPU thread waiting for the recording thread's copies. A yield loop keeps a core busy all along,
+// which the recording and copy threads it waits for may need when there are few. With
+// GOW3_ORDER_WAIT_BLOCK=1 a wait yields for OrderWaitSpin, then sleeps until the counter it waits
+// on advances (WakeOrderWaiters), at most 1 ms at a time. Off by default: on a GTX 1050 Ti held to
+// 4 cores it gave 42.3 FPS against 41.4 and 41.9, and on 2 cores/4 threads 38.7 against 38.7
+// (most waits end within the spin); a CPU-bound PC with few cores was not tried.
+namespace {
+struct OrderWake {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::atomic<u32> sleepers{0};
+};
+OrderWake& OrderWakeState() {
+    static OrderWake state;
+    return state;
+}
+constexpr auto OrderWaitSpin = std::chrono::microseconds{50};
+bool OrderWaitBlocks() {
+    static const bool on = [] {
+        const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+        const char* env = std::getenv("GOW3_ORDER_WAIT_BLOCK");
+        const bool block = env && env[0] == '1';
+        if (!block) {
+            return false;
+        }
+        std::printf("Scheduler: order waits %s (%u hardware threads; GOW3_ORDER_WAIT_BLOCK)\n",
+                    "yield, then block", threads);
+        std::fflush(stdout);
+        return true;
+    }();
+    return on;
+}
+// Waits until done(), calling help() before each look (kicks, helping the copy threads).
+template <typename Done, typename Help>
+void WaitOrdered(Done&& done, Help&& help) {
+    const bool blocks = OrderWaitBlocks();
+    const auto start = blocks ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    while (!done()) {
+        help();
+        if (!blocks || std::chrono::steady_clock::now() - start < OrderWaitSpin) {
+            std::this_thread::yield();
+            continue;
+        }
+        auto& wake = OrderWakeState();
+        wake.sleepers.fetch_add(1, std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        {
+            std::unique_lock lock{wake.mutex};
+            if (!done()) {
+                wake.cv.wait_for(lock, std::chrono::milliseconds{1});
+            }
+        }
+        wake.sleepers.fetch_sub(1, std::memory_order_relaxed);
+    }
+}
+} // namespace
+
+void WakeOrderWaiters() {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    auto& wake = OrderWakeState();
+    if (wake.sleepers.load(std::memory_order_relaxed) != 0) {
+        std::scoped_lock lock{wake.mutex};
+        wake.cv.notify_all();
+    }
+}
+
 void Scheduler::WaitDeferredSignals() {
     guest_write_epoch.fetch_add(1, std::memory_order_relaxed);
     const u64 issued = deferred_signals_issued.load(std::memory_order_relaxed);
@@ -335,11 +406,9 @@ void Scheduler::WaitDeferredSignals() {
     Gow3Stats::WaitTimer timer{Gow3Stats::host_copies_wait_ns};
     const auto start = std::chrono::steady_clock::now();
     KickRecording(true);
-    while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
-        // Helps the copy threads the signals wait for.
-        Gow3Copy::WaitAsync();
-        std::this_thread::yield();
-    }
+    // Helps the copy threads the signals wait for.
+    WaitOrdered([&] { return deferred_signals_done->load(std::memory_order_acquire) >= issued; },
+                [] { Gow3Copy::WaitAsync(); });
     if (OrderWaitStatsEnabled()) {
         NoteOrderWait(0, start);
     }
@@ -354,11 +423,10 @@ void Scheduler::WaitGuestOrder(const GuestOrder& order) {
         return;
     }
     const auto start = std::chrono::steady_clock::now();
-    while (!met()) {
+    WaitOrdered(met, [this] {
         KickRecording(true);
         Gow3Copy::WaitAsync();
-        std::this_thread::yield();
-    }
+    });
     if (OrderWaitStatsEnabled()) {
         NoteOrderWait(3, start);
     }
@@ -371,9 +439,8 @@ void Scheduler::WaitHostCopies() {
         Gow3Stats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
         const auto start = std::chrono::steady_clock::now();
         KickRecording(true);
-        while (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
-            std::this_thread::yield();
-        }
+        WaitOrdered([this] { return host_copies_done.load(std::memory_order_acquire) >= host_copies_issued; },
+                    [] {});
         if (OrderWaitStatsEnabled()) {
             NoteOrderWait(1, start);
         }
@@ -403,16 +470,16 @@ void Scheduler::WaitHostCopies() {
 // past the copy only through a later label, which waits for everything (WaitHostCopies). The
 // recording thread runs its copies in order, so waiting for the newest overlapping one covers
 // the older ones. The copy threads' tasks carry no ranges: waited for as before.
+// Measured +1-3 FPS in a heavy area (0.6.0 base); on by default, GOW3_RANGED_COPY_WAITS=0: off.
 void Scheduler::WaitHostCopiesFor(u64 address, u64 size) {
     static const bool ranged = [] {
         const char* env = std::getenv("GOW3_RANGED_COPY_WAITS");
-        const bool on = env && env[0] == '1';
-        if (on) {
-            std::printf("Scalar copies on the CPU: wait only for the copies they overwrite "
-                        "(GOW3_RANGED_COPY_WAITS=1)\n");
-        }
+        const bool on = !(env && env[0] == '0');
+        std::printf("Scalar copies on the CPU: %s (GOW3_RANGED_COPY_WAITS=0: wait for all)\n",
+                    on ? "wait only for the copies they overwrite" : "wait for every queued copy");
         return on;
     }();
+    static const bool stats = std::getenv("GOW3_FRAME_STATS") != nullptr;
     if (!ranged) {
         WaitHostCopies();
         return;
@@ -439,7 +506,8 @@ void Scheduler::WaitHostCopiesFor(u64 address, u64 size) {
     static u64 skipped = 0, waited = 0;
     static auto last = std::chrono::steady_clock::now();
     ++(need ? waited : skipped);
-    if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::seconds{5}) {
+    if (const auto now = stats ? std::chrono::steady_clock::now() : last;
+        now - last >= std::chrono::seconds{5}) {
         last = now;
         std::printf("Scalar copy waits (5 s): %llu for overlapping copies, %llu not needed\n",
                     static_cast<unsigned long long>(waited), static_cast<unsigned long long>(skipped));
@@ -450,9 +518,8 @@ void Scheduler::WaitHostCopiesFor(u64 address, u64 size) {
         Gow3Stats::WaitTimer timer{Gow3Stats::host_copies_wait_ns};
         Gow3Stats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
         KickRecording(true);
-        while (host_copies_done.load(std::memory_order_acquire) < need) {
-            std::this_thread::yield();
-        }
+        WaitOrdered([this, need] { return host_copies_done.load(std::memory_order_acquire) >= need; },
+                    [] {});
     }
     if (Gow3Copy::Idle()) {
         return;
@@ -516,8 +583,14 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
         // Spin briefly before sleeping: the next chunk usually follows within microseconds,
         // and a sleeping recorder costs the GPU thread a wake-up syscall per kick. With few
         // hardware threads (Steam Deck: 8) the spin would take time from guest threads.
-        static const auto spin_time = std::chrono::microseconds(
-            Gow3Threads::Available() >= 12 ? 200 : 20);
+        // gow3 26 Nov 2026: GOW3_RECORDER_SPIN_US overrides (a laptop's integrated GPU shares the
+        // package's power with the cores: a spinning core can lower the GPU's clock).
+        static const auto spin_time = std::chrono::microseconds([] {
+            if (const char* env = std::getenv("GOW3_RECORDER_SPIN_US")) {
+                return std::clamp(std::atoi(env), 0, 2000);
+            }
+            return Gow3Threads::Available() >= 12 ? 200 : 20;
+        }());
         const auto spin_until = std::chrono::steady_clock::now() + spin_time;
         for (u32 spins = 1; queued_chunks.load(std::memory_order_acquire) == 0; ++spins) {
             __builtin_ia32_pause();

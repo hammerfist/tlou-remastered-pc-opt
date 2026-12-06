@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <chrono>
+#include "gow3_toggles.h"
+
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
@@ -72,6 +75,25 @@ struct IrqController {
     void Signal(InterruptId irq) {
         ASSERT_MSG(static_cast<u32>(irq) <= static_cast<u32>(InterruptId::InterruptIdMax),
                    "Unexpected IRQ signaled");
+        // gow3 29 Nov 2026 (GOW3_P0_STATS=1): delivery time, for the new renderer's Phase 0.
+        static const bool timed = [] {
+            const char* env = std::getenv("GOW3_P0_STATS");
+            return env && env[0] == '1';
+        }();
+        struct Timed {
+            std::chrono::steady_clock::time_point start;
+            bool on;
+            ~Timed() {
+                if (on) {
+                    Gow3Stats::irq_signals.fetch_add(1, std::memory_order_relaxed);
+                    Gow3Stats::irq_signal_ns.fetch_add(
+                        u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - start)
+                                .count()),
+                        std::memory_order_relaxed);
+                }
+            }
+        } timing{timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}, timed};
         auto& ctx = irq_contexts[static_cast<u32>(irq)];
         std::unique_lock lock{ctx.m_lock};
 

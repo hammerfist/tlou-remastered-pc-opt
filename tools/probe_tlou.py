@@ -27,8 +27,9 @@ def find_update(game):
         return None
     candidates = [Path(chosen)] if chosen else [game.parent / (game.name + s) for s in UPDATE_SUFFIXES]
     for candidate in candidates:
-        if (candidate / "eboot.bin").is_file() and (candidate / "sce_sys/param.sfo").is_file():
-            return candidate.resolve()
+        for root in (candidate / "uroot", candidate):
+            if (root / "eboot.bin").is_file() and (root / "sce_sys/param.sfo").is_file():
+                return root.resolve()
     return None
 
 
@@ -154,6 +155,29 @@ def job_sleep_wait_patch():
     if not 1 <= ms <= 127 or ms == 10:
         return []
     return [(0xC87D9F, "BA0A000000", "BA" + ms.to_bytes(4, "little").hex().upper())]
+# Lighter effects (TLOU_LIGHT_EFFECTS=1, off by default): the game's own render settings
+# (tools/tlou_render_settings.py) for effects that cost GPU time, turned down. The runtime writes
+# them into every area's and cutscene's settings (src/runtime_render_settings.h).
+# (offset in render-settings, f/i/b, value, name)
+LIGHT_EFFECTS = []
+
+
+def render_settings_file(user, out):
+    """The render settings overrides for this run: the lighter-effects preset (TLOU_LIGHT_EFFECTS=1),
+    then the player's own (user/render-settings.txt, or the file TLOU_RENDER_SETTINGS names; "none"
+    for none), which win. None when there are none."""
+    lines = []
+    if os.environ.get("TLOU_LIGHT_EFFECTS") == "1":
+        lines += [f"{offset:#06x} {kind} {value} {name}" for offset, kind, value, name in LIGHT_EFFECTS]
+    chosen = os.environ.get("TLOU_RENDER_SETTINGS") or str(user / "render-settings.txt")
+    if chosen != "none" and Path(chosen).is_file():
+        lines += Path(chosen).read_text(encoding="utf-8", errors="replace").splitlines()
+    if not any(line.split("#")[0].strip() for line in lines):
+        return None
+    path = out / "render-settings.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
 # Every language in the game's menus (issue #156; TLOU_ALL_LANGUAGES=0 keeps the Americas set). The
 # executable holds one product config per regional release (product-config.cpp, registered at
 # 0x41340) and picks it by USER_DEFINED_PARAM_1 of param.sfo (552 here). Its language mask (+0x1b0)
@@ -211,7 +235,8 @@ def aim_assist_off_patch():
             (cave1, nops(15), code1 + nops(15 - len(code1) // 2)),
             (cave2, nops(15), code2 + nops(15 - len(code2) // 2)),
             (cave3, nops(15), code3 + nops(15 - len(code3) // 2))]
-# The PS4 Pro's shadows (TLOU_PRO_SHADOWS=0 keeps the base PS4's). On a Pro (sceKernelIsNeoMode, the
+# The PS4 Pro's shadows (TLOU_PRO_SHADOWS=1; since 29 Nov 2026 the base PS4's are the default).
+# On a Pro (sceKernelIsNeoMode, the
 # engine's IsNeo at 0xB28670) the game sets the render options' (0x181A770) "Neo Enhancements" mode
 # (+0x7FC: resolution, framerate, quality), which picks the resolution (+0xF0), checkerboard (+0x7D0)
 # and "Toggle On High Detailed Mode" (+0x21D, on in framerate and quality). That flag is read only by
@@ -339,7 +364,12 @@ def render_size_patch(size, extra_mib):
                (0x116BFDC, d(RENDER_DEFAULT[1]), d(size[1]))]
     if extra_mib:
         extra = extra_mib << 20
-        small = min(extra, 88 << 20)   # the first render target heap: 42 -> at most the Pro's 130 MiB
+        # The two render target heaps share the extra as in the Pro's map (+88 and +512 MiB), the
+        # first one at most the Pro's 130 MiB, in 2 MiB steps. Giving the first one up to 88 MiB
+        # before the second got any (crash_fsr3.log: 3200x1800 with FSR Quality draws 2128x1200,
+        # extra 128 MiB, 88 of them to the first heap) left the second, the "Render Target Heap",
+        # 9 MiB short at boot.
+        small = min(extra * 88 // 600, 88 << 20) & ~((2 << 20) - 1)
         total = 0x120000000 + extra
         changes += [(0x2F5E44, "48BA" + q(0x120000000), "48BA" + q(total)),
                     (0x10B36, "49BC" + q(0x120000000), "49BC" + q(total)),
@@ -361,7 +391,14 @@ ASPECT_16_9 = 16 / 9
 
 
 def is_16_9(size):
-    return abs(size[0] / size[1] / ASPECT_16_9 - 1) < 0.003
+    # 1% (from the REDUX fork): 848x480 and 1360x768, the nearest sizes in whole blocks of 16, are
+    # 0.4-0.6% off 16:9 and took the aspect patch for a picture 0.99 times as wide; 16:10 is 10% off.
+    return abs(size[0] / size[1] / ASPECT_16_9 - 1) < 0.01
+
+
+def is_narrow(size):
+    """Narrower than 16:9 (16:10, 4:3, 5:4)."""
+    return size[0] / size[1] / ASPECT_16_9 < 0.99
 
 
 def aspect_patch(size):
@@ -391,6 +428,13 @@ def aspect_patch(size):
         changes.append((stub, nops(room), code))
         call = "E8" + rel(site + 5, stub)
         changes.append((site, original, call + "0F1F00"[:len(original) - 10]))
+    # 5 Dec 2026 (from the REDUX fork): narrower than 16:9 (16:10, 4:3, 5:4), the camera alone
+    # (the same vertical view, less at the sides). The changes below would map the interface's
+    # canvas to 1/R > 1 of the screen, past its edges, so it keeps the whole screen as at 16:9
+    # (squeezed). The icons and the throwables' circle project with (x + 1) * 640 over that whole
+    # canvas, which is the camera's clip space again, so they stay on their targets without R.
+    if r < 1:
+        return changes
     # The interface: its 1280-wide canvas maps to the middle 1/R of the screen (x scale 2/1280R,
     # offset -1/R), also in the debug menus; text's canvas is 1280R wide, and the crosshair divides
     # by it (instead of its own 1280.0 at 0x10FD238); the 3D canvas projection is x R.
@@ -423,6 +467,40 @@ def aspect_patch(size):
     fov = 2 * math.atan(r * math.tan(1.0470927953720093 / 2))
     changes += [(0x10C9890, "2307863F", f(fov)), (0x10C9928, "2307863F", f(fov))]
     return changes
+
+
+def package_login_batch_patch():
+    """Finish each package's login callbacks during the blocking loading screen."""
+    import struct
+
+    site = 0xA558B2
+    stub = 0x91  # Zero-filled padding between the first two functions.
+    screen_state = 0x1519A70  # loadingscreen.cpp's state, at +0x10 in the object.
+    next_callback = 0xA5584A
+    notify_listeners = 0xA558BD
+    return_to_scheduler = 0xA558EC
+
+    def rel32(after, target):
+        return struct.pack("<i", target - after).hex().upper()
+
+    # DoLogin processes one entry per call. Keep the original callback and listener
+    # order, and reload the table on each iteration. States 1 and 2 are the active
+    # loading screen. The scheduler still processes one entry in other states.
+    code = (
+        "39D07F20750C"                                    # cmp eax,edx; jg return; jne check screen
+        "498B9E702D0000"                                  # Original listener-list load
+        "E9" + rel32(stub + 18, notify_listeners)
+        + "8B0D" + rel32(stub + 24, screen_state)         # mov ecx,[screen_state]
+        + "83E90183F901"                                  # sub ecx,1; cmp ecx,1
+        + "0F86" + rel32(stub + 36, next_callback)        # jbe next callback
+        + "E9" + rel32(stub + 41, return_to_scheduler)
+    )
+    return [
+        (0x3E31, "488D3D285C5101", None),  # Loading-screen object reference
+        (next_callback, "498BB728020000498B4F08", None),
+        (stub, "00" * (len(code) // 2), code),
+        (site, "39D07536498B9E702D0000", "E9" + rel32(site + 5, stub) + "90" * 6),
+    ]
 
 
 # Fixes, on in every run.
@@ -461,12 +539,24 @@ def image_patches(elf_path, out_path, patches, applied=None):
         return b""
 
     entries = []
+    owners = {}  # image byte -> the name of the change that writes it
     for name, changes in patches.items():
         differ = [at for at, original, _ in changes if read(at, len(original) // 2) != bytes.fromhex(original)]
         if differ:
             print(f"Patches: '{name}' left out: this executable is not version 01.11's at {differ[0]:#x}")
             continue
-        entries += [(at, bytes.fromhex(replacement)) for at, _, replacement in changes if replacement]
+        ours = [(at, bytes.fromhex(replacement)) for at, _, replacement in changes if replacement]
+        # 5 Dec 2026 (from the REDUX fork): two changes writing the same bytes (one code cave used
+        # by both) would leave neither working, so the later one is left out.
+        clash = next(((at + k, owners[at + k]) for at, data in ours for k in range(len(data))
+                      if at + k in owners), None)
+        if clash:
+            print(f"Patches: '{name}' left out: it writes {clash[0]:#x}, which '{clash[1]}' already changes")
+            continue
+        for at, data in ours:
+            for k in range(len(data)):
+                owners[at + k] = name
+        entries += ours
         if applied is not None:
             applied.add(name)
         print(f"Patches: {name} on")
@@ -525,6 +615,7 @@ def main():
     # replay test) must not stop the game: it is emptied instead, which turns the switch off for
     # the text files, and the run goes on with a warning.
     for name in ("disabled-optimizations.txt", "skip.txt", "readback.trigger", "capture.trigger",
+                 "frame-dump.trigger",
                  "probe-pad.txt"):
         try:
             (user / name).unlink(missing_ok=True)
@@ -673,6 +764,14 @@ def main():
     # The game never draws into its display buffers, so the analyzer sees no frame boundary: it
     # records this many passes (a number in the trigger file overrides it).
     env.setdefault("GOW3_CAPTURE_PASSES", "400")
+    # Pixel shader hashes (hex) whose draws get their textures listed one by one in a capture
+    # (layers, mips and the view the shader reads); read when a capture starts.
+    env.setdefault("GOW3_CAPTURE_DRAW_PS_FILE", str(user / "capture-draws.txt"))
+    # guest-images.trigger in the dump folder ("<address hex> <size hex>" per line) dumps those
+    # cached images (every layer) on the frame this trigger is created; the presented frame too.
+    env.setdefault("GOW3_DUMP_DIR", str(user / "dump"))
+    Path(env["GOW3_DUMP_DIR"]).mkdir(parents=True, exist_ok=True)
+    env.setdefault("GOW3_FRAME_DUMP_TRIGGER", str(user / "frame-dump.trigger"))
     env.setdefault("GOW3_SKIP_FILE", str(user / "skip.txt"))
     # "<lo> <hi>" (hex) in this file copies that GPU-written range back to guest memory once.
     env.setdefault("GOW3_READBACK_TRIGGER", str(user / "readback.trigger"))
@@ -683,8 +782,9 @@ def main():
     # buffers instead of freeing them (~16% of that thread) and small per-draw savings: 39.9 -> 43.4 FPS.
     env.setdefault("GOW3_PREP_POOL", "1")
     env.setdefault("GOW3_CPU_TRIMS", "1")
-    # The game's motion blur off (GOW3_NO_MOTION_BLUR=0 keeps it): its shaders see no movement.
-    env.setdefault("GOW3_NO_MOTION_BLUR", "1")
+    # The game's motion blur and other post-processing effects: gow3.ini post_effects_off (the
+    # launcher's window and the game's PC SETTINGS; motion blur off by default). GOW3_NO_MOTION_BLUR
+    # =0/1 still overrides the motion blur for a run.
     # Optimizations switched off while the game runs (a bit mask, src/runtime_memory.c).
     env.setdefault("GOW3_TOGGLE_FILE", str(user / "disabled-optimizations.txt"))
     if os.environ.get("TLOU_GPU_CHECKPOINTS") == "1":
@@ -702,10 +802,13 @@ def main():
     # TLOU_CHEATS=<name>,...: the cheats above (default: flashlight, unless flashlight_fix=0 in
     # tlou.ini; "none": no cheats).
     # TLOU_FIXES=none leaves out the fixes.
-    patches = dict(FIXES) if os.environ.get("TLOU_FIXES") != "none" else {}
+    fixes_enabled = os.environ.get("TLOU_FIXES") != "none"
+    patches = dict(FIXES) if fixes_enabled else {}
+    if fixes_enabled and os.environ.get("TLOU_FAST_LOADING") != "0":
+        patches["package-login-batch"] = package_login_batch_patch()
     if os.environ.get("TLOU_JOB_SLEEP") != "0":
         patches["job-sleep"] = JOB_SLEEP + job_sleep_wait_patch()
-    if os.environ.get("TLOU_PRO_SHADOWS") != "0":
+    if os.environ.get("TLOU_PRO_SHADOWS") == "1":
         patches["pro-shadows"] = PRO_SHADOWS
     if os.environ.get("TLOU_AMBIENT_SHADOWS") != "quarter":
         patches["ambient-shadows-half"] = AMBIENT_SHADOWS_HALF
@@ -763,6 +866,15 @@ def main():
     aspect_name = f"aspect ratio {output[0]}:{output[1]}"
     if not is_16_9(output) and os.environ.get("TLOU_ASPECT") != "0":
         patches[aspect_name] = aspect_patch(output)
+    elif not is_16_9(output):
+        # 5 Dec 2026 (from the REDUX fork): stretched, the render options' aspect ratio still has to
+        # be the screen's. Left at 16:9 on a 1440x1080 screen the aim reticle sat 2/3 down the
+        # screen; with it the camera keeps the whole 16:9 view (squeezed) and the HUD is right.
+        import struct
+        f = lambda value: struct.pack("<f", value).hex().upper()
+        patches[f"{aspect_name} (stretched)"] = [(0xAB0594, f(ASPECT_16_9), f(output[0] / output[1])),
+                                                 (0xAB091B, f(ASPECT_16_9), f(output[0] / output[1]))]
+        print(f"Aspect ratio: {output[0]}x{output[1]} shows the 16:9 picture stretched (TLOU_ASPECT=0)", flush=True)
     # The launcher's Controls > Flashlight (flashlight_fix in tlou.ini, default on) chooses the
     # flashlight cheat; TLOU_CHEATS set outside wins.
     cheats = os.environ.get("TLOU_CHEATS")
@@ -817,6 +929,9 @@ def main():
           + (f" ({extra} MiB more for its render targets)" if extra else ""), flush=True)
     if red_zone:
         command += ["--red-zone", str(red_zone)]
+    render_settings = render_settings_file(user, out)
+    if render_settings:
+        command += ["--render-settings", str(render_settings)]
     if not args.boot:
         command.append("--check-imports")
     if args.cpu_only:

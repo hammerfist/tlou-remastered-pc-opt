@@ -22,39 +22,104 @@
  * 22 pixels): the longest Russian and Greek names are shortened. */
 enum { TEXT_TITLE, TEXT_DISPLAY_MODE, TEXT_VSYNC, TEXT_FPS_LIMIT, TEXT_ANTI_ALIASING, TEXT_SHARPENING,
        TEXT_PERF_OVERLAY, TEXT_MOUSE_SENS, TEXT_MOUSE_AIM_SENS, TEXT_MOUSE_SCOPE_ON, TEXT_MOUSE_SCOPE_SENS, TEXT_MOUSE_VERTICAL, TEXT_MOUSE_INVERT,
-       TEXT_VIBRATION, TEXT_MORE, TEXT_WINDOWED, TEXT_BORDERLESS, TEXT_FULLSCREEN, TEXT_NEW_SAVE, TEXT_NO_SAVE, TEXT_OVERWRITE, TEXT_ANISOTROPIC, TEXT_COUNT, TEXT_NONE = -1 };
+       TEXT_VIBRATION, TEXT_MORE, TEXT_WINDOWED, TEXT_BORDERLESS, TEXT_FULLSCREEN, TEXT_NEW_SAVE, TEXT_NO_SAVE, TEXT_OVERWRITE, TEXT_ANISOTROPIC, TEXT_FIRE_SHADOWS, TEXT_DELETE, TEXT_DELETE_ASK,
+       TEXT_FLASHLIGHT, TEXT_FLASHLIGHT_OFF, TEXT_FLASHLIGHT_LOW, TEXT_FLASHLIGHT_MEDIUM, TEXT_FLASHLIGHT_HIGH, TEXT_COUNT, TEXT_NONE = -1 };
 static const struct { const char *leave_game, *texts[TEXT_COUNT]; } languages[] = {
-    {"Leave the game?", {"PC SETTINGS", "DISPLAY MODE", "VSYNC", "FRAME RATE LIMIT", "ANTI-ALIASING", "SHARPENING STRENGTH", "PERFORMANCE OVERLAY", "MOUSE SENSITIVITY", "MOUSE AIM SENSITIVITY", "SEPARATE SCOPE SENSITIVITY", "MOUSE SCOPE SENSITIVITY", "MOUSE UP/DOWN SPEED", "INVERT MOUSE UP/DOWN", "CONTROLLER VIBRATION", "MORE PC SETTINGS...", "Windowed", "Borderless", "Fullscreen", "New save", "CONTINUE WITHOUT SAVING", "Overwrite this save?", "ANISOTROPIC FILTERING"}},
-    {"Voulez-vous vraiment quitter ?", {"PARAMÈTRES PC", "MODE D'AFFICHAGE", "SYNCHRO VERTICALE", "LIMITE DE FPS", "ANTICRÉNELAGE", "INTENSITÉ DE LA NETTETÉ", "AFFICHAGE DES PERFORMANCES", "SENSIBILITÉ DE LA SOURIS", "SENSIBILITÉ DE VISÉE (SOURIS)", "SENSIBILITÉ DE LUNETTE SÉPARÉE", "SENSIBILITÉ AVEC LUNETTE (SOURIS)", "VITESSE VERTICALE DE LA SOURIS", "INVERSER LA SOURIS (VERTICAL)", "VIBRATIONS DE LA MANETTE", "PLUS DE PARAMÈTRES PC...", "Fenêtré", "Sans bordure", "Plein écran", "Nouvelle sauvegarde", "CONTINUER SANS SAUVEGARDER", "Écraser cette sauvegarde ?", "FILTRAGE ANISOTROPE"}},
-    {"Abbandonare?", {"IMPOSTAZIONI PC", "MODALITÀ SCHERMO", "VSYNC", "LIMITE FPS", "ANTI-ALIASING", "INTENSITÀ NITIDEZZA", "OVERLAY PRESTAZIONI", "SENSIBILITÀ MOUSE", "SENSIBILITÀ MIRA (MOUSE)", "SENSIBILITÀ MIRINO SEPARATA", "SENSIBILITÀ MIRINO (MOUSE)", "VELOCITÀ VERTICALE MOUSE", "INVERTI MOUSE (VERTICALE)", "VIBRAZIONE CONTROLLER", "ALTRE IMPOSTAZIONI PC...", "Finestra", "Senza bordi", "Schermo intero", "Nuovo salvataggio", "CONTINUA SENZA SALVARE", "Sovrascrivere questo salvataggio?", "FILTRAGGIO ANISOTROPICO"}},
-    {"Spiel verlassen?", {"PC-EINSTELLUNGEN", "ANZEIGEMODUS", "VSYNC", "BILDRATENLIMIT", "KANTENGLÄTTUNG", "SCHÄRFESTÄRKE", "LEISTUNGSANZEIGE", "MAUSEMPFINDLICHKEIT", "MAUSEMPFINDLICHKEIT BEIM ZIELEN", "EIGENE ZIELFERNROHR-EMPFINDLICHKEIT", "MAUSEMPFINDLICHKEIT MIT ZIELFERNROHR", "VERTIKALE MAUSGESCHWINDIGKEIT", "MAUS VERTIKAL INVERTIEREN", "CONTROLLER-VIBRATION", "WEITERE PC-EINSTELLUNGEN...", "Fenster", "Rahmenlos", "Vollbild", "Neuer Spielstand", "OHNE SPEICHERN FORTFAHREN", "Diesen Spielstand überschreiben?", "ANISOTROPE FILTERUNG"}},
-    {"¿Abandonar partida?", {"AJUSTES DE PC", "MODO DE PANTALLA", "VSYNC", "LÍMITE DE FPS", "ANTIALIASING", "INTENSIDAD DE NITIDEZ", "INDICADOR DE RENDIMIENTO", "SENSIBILIDAD DEL RATÓN", "SENSIBILIDAD AL APUNTAR (RATÓN)", "SENSIBILIDAD PROPIA CON VISOR", "SENSIBILIDAD CON VISOR (RATÓN)", "VELOCIDAD VERTICAL DEL RATÓN", "INVERTIR RATÓN (VERTICAL)", "VIBRACIÓN DEL MANDO", "MÁS AJUSTES DE PC...", "Ventana", "Sin bordes", "Pantalla completa", "Nueva partida guardada", "CONTINUAR SIN GUARDAR", "¿Sobrescribir esta partida guardada?", "FILTRADO ANISOTRÓPICO"}},
-    {"Leave the game?", {"PC SETTINGS", "DISPLAY MODE", "VSYNC", "FRAME RATE LIMIT", "ANTI-ALIASING", "SHARPENING STRENGTH", "PERFORMANCE OVERLAY", "MOUSE SENSITIVITY", "MOUSE AIM SENSITIVITY", "SEPARATE SCOPE SENSITIVITY", "MOUSE SCOPE SENSITIVITY", "MOUSE UP/DOWN SPEED", "INVERT MOUSE UP/DOWN", "CONTROLLER VIBRATION", "MORE PC SETTINGS...", "Windowed", "Borderless", "Fullscreen", "New save", "CONTINUE WITHOUT SAVING", "Overwrite this save?", "ANISOTROPIC FILTERING"}},
-    {"Forlad spillet?", {"PC-INDSTILLINGER", "VISNINGSTILSTAND", "VSYNC", "BILLEDHASTIGHEDSGRÆNSE", "KANTUDJÆVNING", "SKARPHEDSSTYRKE", "YDEEVNEVISNING", "MUSEFØLSOMHED", "MUSEFØLSOMHED VED SIGTE", "SEPARAT KIKKERTSIGTE-FØLSOMHED", "MUSEFØLSOMHED MED KIKKERTSIGTE", "LODRET MUSEHASTIGHED", "INVERTER MUS (LODRET)", "CONTROLLERVIBRATION", "FLERE PC-INDSTILLINGER...", "Vindue", "Uden kant", "Fuld skærm", "Nyt gemt spil", "FORTSÆT UDEN AT GEMME", "Overskriv dette gemte spil?", "ANISOTROPISK FILTRERING"}},
-    {"De certeza que queres sair?", {"DEFINIÇÕES DE PC", "MODO DE APRESENTAÇÃO", "VSYNC", "LIMITE DE FPS", "ANTI-ALIASING", "INTENSIDADE DA NITIDEZ", "SOBREPOSIÇÃO DE DESEMPENHO", "SENSIBILIDADE DO RATO", "SENSIBILIDADE DA MIRA (RATO)", "SENSIBILIDADE PRÓPRIA DA LUNETA", "SENSIBILIDADE DA LUNETA (RATO)", "VELOCIDADE VERTICAL DO RATO", "INVERTER RATO (VERTICAL)", "VIBRAÇÃO DO COMANDO", "MAIS DEFINIÇÕES DE PC...", "Janela", "Janela sem margens", "Ecrã inteiro", "Novo jogo guardado", "CONTINUAR SEM GUARDAR", "Substituir este jogo guardado?", "FILTRAGEM ANISOTRÓPICA"}},
-    {"Spel verlaten?", {"PC-INSTELLINGEN", "WEERGAVEMODUS", "VSYNC", "FRAMERATELIMIET", "ANTI-ALIASING", "VERSCHERPINGSSTERKTE", "PRESTATIE-OVERLAY", "MUISGEVOELIGHEID", "MUISGEVOELIGHEID BIJ RICHTEN", "APARTE VIZIERGEVOELIGHEID", "MUISGEVOELIGHEID MET VIZIER", "VERTICALE MUISSNELHEID", "MUIS OMKEREN (VERTICAAL)", "CONTROLLERTRILLING", "MEER PC-INSTELLINGEN...", "Venster", "Randloos", "Volledig scherm", "Nieuwe opgeslagen game", "DOORGAAN ZONDER OPSLAAN", "Deze opgeslagen game overschrijven?", "ANISOTROPE FILTERING"}},
-    {"ゲームを退出しますか？", {"PC設定", "表示モード", "VSYNC", "フレームレート上限", "アンチエイリアス", "シャープネス強度", "パフォーマンス表示", "マウス感度", "エイム時のマウス感度", "スコープ時の感度を使う", "スコープ時のマウス感度", "マウス上下速度", "マウス上下反転", "コントローラーの振動", "その他のPC設定...", "ウィンドウ", "ボーダーレス", "フルスクリーン", "新規セーブ", "セーブせずに続ける", "このセーブデータに上書きしますか？", "異方性フィルタリング"}},
-    {"게임에서 나가시겠습니까?", {"PC 설정", "디스플레이 모드", "수직 동기화", "프레임 속도 제한", "안티에일리어싱", "선명도 강도", "성능 오버레이", "마우스 감도", "조준 시 마우스 감도", "스코프 감도 따로 사용", "스코프 사용 시 마우스 감도", "마우스 상하 속도", "마우스 상하 반전", "컨트롤러 진동", "PC 설정 더 보기...", "창 모드", "테두리 없음", "전체 화면", "새로운 저장", "저장하지 않고 계속", "이 저장 데이터를 덮어쓰시겠습니까?", "이방성 필터링"}},
-    {"Haluatko poistua pelistä?", {"PC-ASETUKSET", "NÄYTTÖTILA", "VSYNC", "KUVATAAJUUDEN RAJA", "REUNANPEHMENNYS", "TERÄVÖINNIN VOIMAKKUUS", "SUORITUSKYKYNÄYTTÖ", "HIIREN HERKKYYS", "HIIREN HERKKYYS TÄHDÄTESSÄ", "ERILLINEN KIIKARIN HERKKYYS", "HIIREN HERKKYYS KIIKARILLA", "HIIREN PYSTYNOPEUS", "KÄÄNNÄ HIIRI (PYSTY)", "OHJAIMEN VÄRINÄ", "LISÄÄ PC-ASETUKSIA...", "Ikkuna", "Reunaton", "Koko näyttö", "Uusi tallennus", "JATKA TALLENTAMATTA", "Korvataanko tämä tallennus?", "ANISOTROPINEN SUODATUS"}},
-    {"Vil du gå ut av spillet?", {"PC-INNSTILLINGER", "VISNINGSMODUS", "VSYNC", "BILDEFREKVENSGRENSE", "KANTUTJEVNING", "SKARPHETSSTYRKE", "YTELSESVISNING", "MUSEFØLSOMHET", "MUSEFØLSOMHET VED SIKTING", "EGEN KIKKERTSIKTE-FØLSOMHET", "MUSEFØLSOMHET MED KIKKERTSIKTE", "VERTIKAL MUSEHASTIGHET", "INVERTER MUS (VERTIKALT)", "KONTROLLERVIBRASJON", "FLERE PC-INNSTILLINGER...", "Vindu", "Uten ramme", "Fullskjerm", "Ny lagring", "FORTSETT UTEN Å LAGRE", "Vil du overskrive denne lagringen?", "ANISOTROPISK FILTRERING"}},
-    {"Lämna spelet?", {"PC-INSTÄLLNINGAR", "VISNINGSLÄGE", "VSYNC", "BILDFREKVENSGRÄNS", "KANTUTJÄMNING", "SKÄRPNINGSSTYRKA", "PRESTANDAVISNING", "MUSKÄNSLIGHET", "MUSKÄNSLIGHET VID SIKTE", "EGEN KÄNSLIGHET FÖR KIKARSIKTE", "MUSKÄNSLIGHET MED KIKARSIKTE", "VERTIKAL MUSHASTIGHET", "INVERTERA MUS (VERTIKALT)", "HANDKONTROLLENS VIBRATION", "FLER PC-INSTÄLLNINGAR...", "Fönster", "Kantlöst", "Helskärm", "Ny sparning", "FORTSÄTT UTAN ATT SPARA", "Skriv över den här sparningen?", "ANISOTROPISK FILTRERING"}},
-    {"確定要離開遊戲嗎？", {"PC 設定", "顯示模式", "垂直同步", "影格率上限", "邊緣柔化", "銳利化強度", "效能顯示", "鼠標靈敏度", "瞄準時鼠標靈敏度", "使用瞄準鏡靈敏度", "瞄準鏡鼠標靈敏度", "鼠標上下速度", "鼠標上下反轉", "控制器震動", "更多 PC 設定...", "視窗", "無邊框", "全螢幕", "新增存檔", "不存檔繼續", "要覆寫此存檔嗎？", "非等向性過濾"}},
-    {"Вы уверены, что хотите выйти?", {"НАСТРОЙКИ ПК", "РЕЖИМ ЭКРАНА", "ВЕРТИКАЛЬНАЯ СИНХРОНИЗАЦИЯ", "ОГРАНИЧЕНИЕ FPS", "СГЛАЖИВАНИЕ", "СИЛА РЕЗКОСТИ", "ПАНЕЛЬ ПРОИЗВОДИТЕЛЬНОСТИ", "ЧУВСТВИТЕЛЬНОСТЬ МЫШИ", "ЧУВСТВ. МЫШИ ПРИ ПРИЦЕЛИВАНИИ", "ОТДЕЛЬНАЯ ЧУВСТВ. С ПРИЦЕЛОМ", "ЧУВСТВ. МЫШИ С ПРИЦЕЛОМ", "СКОРОСТЬ МЫШИ ПО ВЕРТИКАЛИ", "ИНВЕРСИЯ МЫШИ ПО ВЕРТИКАЛИ", "ВИБРАЦИЯ КОНТРОЛЛЕРА", "ДРУГИЕ НАСТРОЙКИ ПК...", "Окно", "Без рамки", "Полный экран", "Новое сохранение", "ПРОДОЛЖИТЬ БЕЗ СОХРАНЕНИЯ", "Перезаписать это сохранение?", "АНИЗОТРОПНАЯ ФИЛЬТРАЦИЯ"}},
-    {"Wyjść z gry?", {"USTAWIENIA PC", "TRYB WYŚWIETLANIA", "VSYNC", "LIMIT KLATEK", "WYGŁADZANIE KRAWĘDZI", "SIŁA WYOSTRZANIA", "WSKAŹNIK WYDAJNOŚCI", "CZUŁOŚĆ MYSZY", "CZUŁOŚĆ MYSZY PRZY CELOWANIU", "OSOBNA CZUŁOŚĆ Z LUNETĄ", "CZUŁOŚĆ MYSZY Z LUNETĄ", "PIONOWA PRĘDKOŚĆ MYSZY", "ODWRÓĆ MYSZ (PION)", "WIBRACJE KONTROLERA", "WIĘCEJ USTAWIEŃ PC...", "Okno", "Bez ramki", "Pełny ekran", "Nowy zapis", "KONTYNUUJ BEZ ZAPISU", "Nadpisać ten zapis?", "FILTROWANIE ANIZOTROPOWE"}},
-    {"¿Abandonar el juego?", {"CONFIGURACIÓN DE PC", "MODO DE PANTALLA", "VSYNC", "LÍMITE DE FPS", "ANTIALIASING", "INTENSIDAD DE NITIDEZ", "INDICADOR DE RENDIMIENTO", "SENSIBILIDAD DEL MOUSE", "SENSIBILIDAD AL APUNTAR (MOUSE)", "SENSIBILIDAD PROPIA CON MIRA", "SENSIBILIDAD CON MIRA (MOUSE)", "VELOCIDAD VERTICAL DEL MOUSE", "INVERTIR MOUSE (VERTICAL)", "VIBRACIÓN DEL CONTROL", "MÁS CONFIGURACIÓN DE PC...", "Ventana", "Sin bordes", "Pantalla completa", "Nueva partida guardada", "CONTINUAR SIN GUARDAR", "¿Sobrescribir esta partida guardada?", "FILTRADO ANISOTRÓPICO"}},
-    {"Sair do jogo?", {"CONFIGURAÇÕES DE PC", "MODO DE EXIBIÇÃO", "VSYNC", "LIMITE DE FPS", "ANTISSERRILHAMENTO", "INTENSIDADE DA NITIDEZ", "OVERLAY DE DESEMPENHO", "SENSIBILIDADE DO MOUSE", "SENSIBILIDADE DA MIRA (MOUSE)", "SENSIBILIDADE PRÓPRIA DA LUNETA", "SENSIBILIDADE DA LUNETA (MOUSE)", "VELOCIDADE VERTICAL DO MOUSE", "INVERTER MOUSE (VERTICAL)", "VIBRAÇÃO DO CONTROLE", "MAIS CONFIGURAÇÕES DE PC...", "Janela", "Janela sem bordas", "Tela cheia", "Novo jogo salvo", "CONTINUAR SEM SALVAR", "Sobrescrever este jogo salvo?", "FILTRAGEM ANISOTRÓPICA"}},
-    {"Έξοδος από το παιχνίδι;", {"ΡΥΘΜΙΣΕΙΣ PC", "ΛΕΙΤΟΥΡΓΙΑ ΟΘΟΝΗΣ", "VSYNC", "ΟΡΙΟ FPS", "ΕΞΟΜΑΛΥΝΣΗ ΑΚΜΩΝ", "ΕΝΤΑΣΗ ΟΞΥΤΗΤΑΣ", "ΕΝΔΕΙΞΗ ΑΠΟΔΟΣΗΣ", "ΕΥΑΙΣΘΗΣΙΑ ΠΟΝΤΙΚΙΟΥ", "ΕΥΑΙΣΘ. ΣΤΟΧΕΥΣΗΣ (ΠΟΝΤΙΚΙ)", "ΞΕΧΩΡΙΣΤΗ ΕΥΑΙΣΘ. ΔΙΟΠΤΡΑΣ", "ΕΥΑΙΣΘ. ΔΙΟΠΤΡΑΣ (ΠΟΝΤΙΚΙ)", "ΚΑΤΑΚΟΡΥΦΗ ΤΑΧΥΤΗΤΑ ΠΟΝΤΙΚΙΟΥ", "ΑΝΤΙΣΤΡΟΦΗ ΠΟΝΤΙΚΙΟΥ (ΚΑΘΕΤΑ)", "ΔΟΝΗΣΗ ΧΕΙΡΙΣΤΗΡΙΟΥ", "ΠΕΡΙΣΣΟΤΕΡΕΣ ΡΥΘΜΙΣΕΙΣ PC...", "Παράθυρο", "Χωρίς περίγραμμα", "Πλήρης οθόνη", "Νέα αποθήκευση", "ΣΥΝΕΧΕΙΑ ΧΩΡΙΣ ΑΠΟΘΗΚΕΥΣΗ", "Αντικατάσταση αυτής της αποθήκευσης;", "ΑΝΙΣΟΤΡΟΠΙΚΟ ΦΙΛΤΡΑΡΙΣΜΑ"}},
-    {"Odejít ze hry?", {"NASTAVENÍ PC", "REŽIM ZOBRAZENÍ", "VSYNC", "OMEZENÍ SNÍMKOVÉ FREKVENCE", "VYHLAZOVÁNÍ HRAN", "SÍLA ZOSTŘENÍ", "UKAZATEL VÝKONU", "CITLIVOST MYŠI", "CITLIVOST MYŠI PŘI MÍŘENÍ", "VLASTNÍ CITLIVOST S OPTIKOU", "CITLIVOST MYŠI S OPTIKOU", "SVISLÁ RYCHLOST MYŠI", "OBRÁTIT MYŠ (SVISLE)", "VIBRACE OVLADAČE", "DALŠÍ NASTAVENÍ PC...", "Okno", "Bez okrajů", "Celá obrazovka", "Nová uložená pozice", "POKRAČOVAT BEZ ULOŽENÍ", "Přepsat tuto uloženou pozici?", "ANIZOTROPNÍ FILTROVÁNÍ"}},
-    {"Oyundan çıkılsın mı?", {"PC AYARLARI", "EKRAN MODU", "VSYNC", "KARE HIZI SINIRI", "KENAR YUMUŞATMA", "KESKİNLEŞTİRME GÜCÜ", "PERFORMANS GÖSTERGESİ", "FARE HASSASİYETİ", "NİŞAN ALIRKEN FARE HASSASİYETİ", "AYRI DÜRBÜN HASSASİYETİ", "DÜRBÜNLE FARE HASSASİYETİ", "FARE DİKEY HIZI", "FAREYİ TERS ÇEVİR (DİKEY)", "KUMANDA TİTREŞİMİ", "DAHA FAZLA PC AYARI...", "Pencere", "Kenarlıksız", "Tam ekran", "Yeni kayıt", "KAYDETMEDEN DEVAM ET", "Bu kayıt üzerine yazılsın mı?", "ANİZOTROPİK FİLTRELEME"}},
+    {"Leave the game?", {"PC SETTINGS", "DISPLAY MODE", "VSYNC", "FRAME RATE LIMIT", "ANTI-ALIASING", "SHARPENING STRENGTH", "PERFORMANCE OVERLAY", "MOUSE SENSITIVITY", "MOUSE AIM SENSITIVITY", "SEPARATE SCOPE SENSITIVITY", "MOUSE SCOPE SENSITIVITY", "MOUSE UP/DOWN SPEED", "INVERT MOUSE UP/DOWN", "CONTROLLER VIBRATION", "MORE PC SETTINGS...", "Windowed", "Borderless", "Fullscreen", "New save", "CONTINUE WITHOUT SAVING", "Overwrite this save?", "ANISOTROPIC FILTERING", "ENABLE EXTRA SHADOWS", "DELETE", "Delete this save?", "JOEL’S VOLUMETRIC FLASHLIGHT", "Off", "Low", "Medium", "High"}},
+    {"Voulez-vous vraiment quitter ?", {"PARAMÈTRES PC", "MODE D'AFFICHAGE", "SYNCHRO VERTICALE", "LIMITE DE FPS", "ANTICRÉNELAGE", "INTENSITÉ DE LA NETTETÉ", "AFFICHAGE DES PERFORMANCES", "SENSIBILITÉ DE LA SOURIS", "SENSIBILITÉ DE VISÉE (SOURIS)", "SENSIBILITÉ DE LUNETTE SÉPARÉE", "SENSIBILITÉ AVEC LUNETTE (SOURIS)", "VITESSE VERTICALE DE LA SOURIS", "INVERSER LA SOURIS (VERTICAL)", "VIBRATIONS DE LA MANETTE", "PLUS DE PARAMÈTRES PC...", "Fenêtré", "Sans bordure", "Plein écran", "Nouvelle sauvegarde", "CONTINUER SANS SAUVEGARDER", "Écraser cette sauvegarde ?", "FILTRAGE ANISOTROPE", "ACTIVER LES OMBRES SUPPLÉMENTAIRES", "SUPPRIMER", "Supprimer cette sauvegarde ?", "LAMPE VOLUMÉTRIQUE DE JOEL", "Désactivé", "Faible", "Moyen", "Élevé"}},
+    {"Abbandonare?", {"IMPOSTAZIONI PC", "MODALITÀ SCHERMO", "VSYNC", "LIMITE FPS", "ANTI-ALIASING", "INTENSITÀ NITIDEZZA", "OVERLAY PRESTAZIONI", "SENSIBILITÀ MOUSE", "SENSIBILITÀ MIRA (MOUSE)", "SENSIBILITÀ MIRINO SEPARATA", "SENSIBILITÀ MIRINO (MOUSE)", "VELOCITÀ VERTICALE MOUSE", "INVERTI MOUSE (VERTICALE)", "VIBRAZIONE CONTROLLER", "ALTRE IMPOSTAZIONI PC...", "Finestra", "Senza bordi", "Schermo intero", "Nuovo salvataggio", "CONTINUA SENZA SALVARE", "Sovrascrivere questo salvataggio?", "FILTRAGGIO ANISOTROPICO", "ATTIVA OMBRE AGGIUNTIVE", "ELIMINA", "Eliminare questo salvataggio?", "TORCIA VOLUMETRICA DI JOEL", "Disattivata", "Bassa", "Media", "Alta"}},
+    {"Spiel verlassen?", {"PC-EINSTELLUNGEN", "ANZEIGEMODUS", "VSYNC", "BILDRATENLIMIT", "KANTENGLÄTTUNG", "SCHÄRFESTÄRKE", "LEISTUNGSANZEIGE", "MAUSEMPFINDLICHKEIT", "MAUSEMPFINDLICHKEIT BEIM ZIELEN", "EIGENE ZIELFERNROHR-EMPFINDLICHKEIT", "MAUSEMPFINDLICHKEIT MIT ZIELFERNROHR", "VERTIKALE MAUSGESCHWINDIGKEIT", "MAUS VERTIKAL INVERTIEREN", "CONTROLLER-VIBRATION", "WEITERE PC-EINSTELLUNGEN...", "Fenster", "Rahmenlos", "Vollbild", "Neuer Spielstand", "OHNE SPEICHERN FORTFAHREN", "Diesen Spielstand überschreiben?", "ANISOTROPE FILTERUNG", "ZUSÄTZLICHE SCHATTEN AKTIVIEREN", "LÖSCHEN", "Diesen Spielstand löschen?", "JOELS VOLUMETRISCHES LICHT", "Aus", "Niedrig", "Mittel", "Hoch"}},
+    {"¿Abandonar partida?", {"AJUSTES DE PC", "MODO DE PANTALLA", "VSYNC", "LÍMITE DE FPS", "ANTIALIASING", "INTENSIDAD DE NITIDEZ", "INDICADOR DE RENDIMIENTO", "SENSIBILIDAD DEL RATÓN", "SENSIBILIDAD AL APUNTAR (RATÓN)", "SENSIBILIDAD PROPIA CON VISOR", "SENSIBILIDAD CON VISOR (RATÓN)", "VELOCIDAD VERTICAL DEL RATÓN", "INVERTIR RATÓN (VERTICAL)", "VIBRACIÓN DEL MANDO", "MÁS AJUSTES DE PC...", "Ventana", "Sin bordes", "Pantalla completa", "Nueva partida guardada", "CONTINUAR SIN GUARDAR", "¿Sobrescribir esta partida guardada?", "FILTRADO ANISOTRÓPICO", "ACTIVAR SOMBRAS ADICIONALES", "BORRAR", "¿Borrar esta partida guardada?", "LINTERNA VOLUMÉTRICA DE JOEL", "Desactivada", "Baja", "Media", "Alta"}},
+    {"Leave the game?", {"PC SETTINGS", "DISPLAY MODE", "VSYNC", "FRAME RATE LIMIT", "ANTI-ALIASING", "SHARPENING STRENGTH", "PERFORMANCE OVERLAY", "MOUSE SENSITIVITY", "MOUSE AIM SENSITIVITY", "SEPARATE SCOPE SENSITIVITY", "MOUSE SCOPE SENSITIVITY", "MOUSE UP/DOWN SPEED", "INVERT MOUSE UP/DOWN", "CONTROLLER VIBRATION", "MORE PC SETTINGS...", "Windowed", "Borderless", "Fullscreen", "New save", "CONTINUE WITHOUT SAVING", "Overwrite this save?", "ANISOTROPIC FILTERING", "ENABLE EXTRA SHADOWS", "DELETE", "Delete this save?", "JOEL’S VOLUMETRIC FLASHLIGHT", "Off", "Low", "Medium", "High"}},
+    {"Forlad spillet?", {"PC-INDSTILLINGER", "VISNINGSTILSTAND", "VSYNC", "BILLEDHASTIGHEDSGRÆNSE", "KANTUDJÆVNING", "SKARPHEDSSTYRKE", "YDEEVNEVISNING", "MUSEFØLSOMHED", "MUSEFØLSOMHED VED SIGTE", "SEPARAT KIKKERTSIGTE-FØLSOMHED", "MUSEFØLSOMHED MED KIKKERTSIGTE", "LODRET MUSEHASTIGHED", "INVERTER MUS (LODRET)", "CONTROLLERVIBRATION", "FLERE PC-INDSTILLINGER...", "Vindue", "Uden kant", "Fuld skærm", "Nyt gemt spil", "FORTSÆT UDEN AT GEMME", "Overskriv dette gemte spil?", "ANISOTROPISK FILTRERING", "AKTIVÉR EKSTRA SKYGGER", "SLET", "Slet dette gemte spil?", "JOELS VOLUMETRISKE LYGTE", "Fra", "Lav", "Mellem", "Høj"}},
+    {"De certeza que queres sair?", {"DEFINIÇÕES DE PC", "MODO DE APRESENTAÇÃO", "VSYNC", "LIMITE DE FPS", "ANTI-ALIASING", "INTENSIDADE DA NITIDEZ", "SOBREPOSIÇÃO DE DESEMPENHO", "SENSIBILIDADE DO RATO", "SENSIBILIDADE DA MIRA (RATO)", "SENSIBILIDADE PRÓPRIA DA LUNETA", "SENSIBILIDADE DA LUNETA (RATO)", "VELOCIDADE VERTICAL DO RATO", "INVERTER RATO (VERTICAL)", "VIBRAÇÃO DO COMANDO", "MAIS DEFINIÇÕES DE PC...", "Janela", "Janela sem margens", "Ecrã inteiro", "Novo jogo guardado", "CONTINUAR SEM GUARDAR", "Substituir este jogo guardado?", "FILTRAGEM ANISOTRÓPICA", "ATIVAR SOMBRAS EXTRAS", "ELIMINAR", "Eliminar este jogo guardado?", "LANTERNA VOLUMÉTRICA DO JOEL", "Desligado", "Baixo", "Médio", "Alto"}},
+    {"Spel verlaten?", {"PC-INSTELLINGEN", "WEERGAVEMODUS", "VSYNC", "FRAMERATELIMIET", "ANTI-ALIASING", "VERSCHERPINGSSTERKTE", "PRESTATIE-OVERLAY", "MUISGEVOELIGHEID", "MUISGEVOELIGHEID BIJ RICHTEN", "APARTE VIZIERGEVOELIGHEID", "MUISGEVOELIGHEID MET VIZIER", "VERTICALE MUISSNELHEID", "MUIS OMKEREN (VERTICAAL)", "CONTROLLERTRILLING", "MEER PC-INSTELLINGEN...", "Venster", "Randloos", "Volledig scherm", "Nieuwe opgeslagen game", "DOORGAAN ZONDER OPSLAAN", "Deze opgeslagen game overschrijven?", "ANISOTROPE FILTERING", "EXTRA SCHADUWEN INSCHAKELEN", "WISSEN", "Deze opgeslagen game wissen?", "JOELS VOLUMETRISCHE ZAKLAMP", "Uit", "Laag", "Gemiddeld", "Hoog"}},
+    {"ゲームを退出しますか？", {"PC設定", "表示モード", "VSYNC", "フレームレート上限", "アンチエイリアス", "シャープネス強度", "パフォーマンス表示", "マウス感度", "エイム時のマウス感度", "スコープ時の感度を使う", "スコープ時のマウス感度", "マウス上下速度", "マウス上下反転", "コントローラーの振動", "その他のPC設定...", "ウィンドウ", "ボーダーレス", "フルスクリーン", "新規セーブ", "セーブせずに続ける", "このセーブデータに上書きしますか？", "異方性フィルタリング", "追加の影を有効にする", "削除", "このセーブデータを削除しますか？", "ジョエルのライトの光の筋", "オフ", "低", "中", "高"}},
+    {"게임에서 나가시겠습니까?", {"PC 설정", "디스플레이 모드", "수직 동기화", "프레임 속도 제한", "안티에일리어싱", "선명도 강도", "성능 오버레이", "마우스 감도", "조준 시 마우스 감도", "스코프 감도 따로 사용", "스코프 사용 시 마우스 감도", "마우스 상하 속도", "마우스 상하 반전", "컨트롤러 진동", "PC 설정 더 보기...", "창 모드", "테두리 없음", "전체 화면", "새로운 저장", "저장하지 않고 계속", "이 저장 데이터를 덮어쓰시겠습니까?", "이방성 필터링", "추가 그림자 켜기", "삭제", "이 저장 데이터를 삭제하시겠습니까?", "조엘 손전등 빛줄기", "끄기", "낮음", "중간", "높음"}},
+    {"Haluatko poistua pelistä?", {"PC-ASETUKSET", "NÄYTTÖTILA", "VSYNC", "KUVATAAJUUDEN RAJA", "REUNANPEHMENNYS", "TERÄVÖINNIN VOIMAKKUUS", "SUORITUSKYKYNÄYTTÖ", "HIIREN HERKKYYS", "HIIREN HERKKYYS TÄHDÄTESSÄ", "ERILLINEN KIIKARIN HERKKYYS", "HIIREN HERKKYYS KIIKARILLA", "HIIREN PYSTYNOPEUS", "KÄÄNNÄ HIIRI (PYSTY)", "OHJAIMEN VÄRINÄ", "LISÄÄ PC-ASETUKSIA...", "Ikkuna", "Reunaton", "Koko näyttö", "Uusi tallennus", "JATKA TALLENTAMATTA", "Korvataanko tämä tallennus?", "ANISOTROPINEN SUODATUS", "OTA LISÄVARJOT KÄYTTÖÖN", "POISTA", "Poistetaanko tämä tallennus?", "JOELIN TASKULAMPUN VALOKIILA", "Pois", "Matala", "Keskitaso", "Korkea"}},
+    {"Vil du gå ut av spillet?", {"PC-INNSTILLINGER", "VISNINGSMODUS", "VSYNC", "BILDEFREKVENSGRENSE", "KANTUTJEVNING", "SKARPHETSSTYRKE", "YTELSESVISNING", "MUSEFØLSOMHET", "MUSEFØLSOMHET VED SIKTING", "EGEN KIKKERTSIKTE-FØLSOMHET", "MUSEFØLSOMHET MED KIKKERTSIKTE", "VERTIKAL MUSEHASTIGHET", "INVERTER MUS (VERTIKALT)", "KONTROLLERVIBRASJON", "FLERE PC-INNSTILLINGER...", "Vindu", "Uten ramme", "Fullskjerm", "Ny lagring", "FORTSETT UTEN Å LAGRE", "Vil du overskrive denne lagringen?", "ANISOTROPISK FILTRERING", "AKTIVER EKSTRA SKYGGER", "SLETT", "Vil du slette denne lagringen?", "JOELS VOLUMETRISKE LOMMELYKT", "Av", "Lav", "Middels", "Høy"}},
+    {"Lämna spelet?", {"PC-INSTÄLLNINGAR", "VISNINGSLÄGE", "VSYNC", "BILDFREKVENSGRÄNS", "KANTUTJÄMNING", "SKÄRPNINGSSTYRKA", "PRESTANDAVISNING", "MUSKÄNSLIGHET", "MUSKÄNSLIGHET VID SIKTE", "EGEN KÄNSLIGHET FÖR KIKARSIKTE", "MUSKÄNSLIGHET MED KIKARSIKTE", "VERTIKAL MUSHASTIGHET", "INVERTERA MUS (VERTIKALT)", "HANDKONTROLLENS VIBRATION", "FLER PC-INSTÄLLNINGAR...", "Fönster", "Kantlöst", "Helskärm", "Ny sparning", "FORTSÄTT UTAN ATT SPARA", "Skriv över den här sparningen?", "ANISOTROPISK FILTRERING", "AKTIVERA EXTRA SKUGGOR", "RADERA", "Radera den här sparningen?", "JOELS VOLYMETRISKA FICKLAMPA", "Av", "Låg", "Medel", "Hög"}},
+    {"確定要離開遊戲嗎？", {"PC 設定", "顯示模式", "垂直同步", "影格率上限", "邊緣柔化", "銳利化強度", "效能顯示", "鼠標靈敏度", "瞄準時鼠標靈敏度", "使用瞄準鏡靈敏度", "瞄準鏡鼠標靈敏度", "鼠標上下速度", "鼠標上下反轉", "控制器震動", "更多 PC 設定...", "視窗", "無邊框", "全螢幕", "新增存檔", "不存檔繼續", "要覆寫此存檔嗎？", "非等向性過濾", "啟用額外陰影", "刪除", "要刪除此存檔嗎？", "喬爾手電筒光束", "關閉", "低", "中", "高"}},
+    {"Вы уверены, что хотите выйти?", {"НАСТРОЙКИ ПК", "РЕЖИМ ЭКРАНА", "ВЕРТИКАЛЬНАЯ СИНХРОНИЗАЦИЯ", "ОГРАНИЧЕНИЕ FPS", "СГЛАЖИВАНИЕ", "СИЛА РЕЗКОСТИ", "ПАНЕЛЬ ПРОИЗВОДИТЕЛЬНОСТИ", "ЧУВСТВИТЕЛЬНОСТЬ МЫШИ", "ЧУВСТВ. МЫШИ ПРИ ПРИЦЕЛИВАНИИ", "ОТДЕЛЬНАЯ ЧУВСТВ. С ПРИЦЕЛОМ", "ЧУВСТВ. МЫШИ С ПРИЦЕЛОМ", "СКОРОСТЬ МЫШИ ПО ВЕРТИКАЛИ", "ИНВЕРСИЯ МЫШИ ПО ВЕРТИКАЛИ", "ВИБРАЦИЯ КОНТРОЛЛЕРА", "ДРУГИЕ НАСТРОЙКИ ПК...", "Окно", "Без рамки", "Полный экран", "Новое сохранение", "ПРОДОЛЖИТЬ БЕЗ СОХРАНЕНИЯ", "Перезаписать это сохранение?", "АНИЗОТРОПНАЯ ФИЛЬТРАЦИЯ", "ВКЛЮЧИТЬ ДОПОЛНИТЕЛЬНЫЕ ТЕНИ", "УДАЛИТЬ", "Удалить это сохранение?", "ОБЪЁМНЫЙ СВЕТ ФОНАРИКА ДЖОЭЛА", "Выкл.", "Низкий", "Средний", "Высокий"}},
+    {"Wyjść z gry?", {"USTAWIENIA PC", "TRYB WYŚWIETLANIA", "VSYNC", "LIMIT KLATEK", "WYGŁADZANIE KRAWĘDZI", "SIŁA WYOSTRZANIA", "WSKAŹNIK WYDAJNOŚCI", "CZUŁOŚĆ MYSZY", "CZUŁOŚĆ MYSZY PRZY CELOWANIU", "OSOBNA CZUŁOŚĆ Z LUNETĄ", "CZUŁOŚĆ MYSZY Z LUNETĄ", "PIONOWA PRĘDKOŚĆ MYSZY", "ODWRÓĆ MYSZ (PION)", "WIBRACJE KONTROLERA", "WIĘCEJ USTAWIEŃ PC...", "Okno", "Bez ramki", "Pełny ekran", "Nowy zapis", "KONTYNUUJ BEZ ZAPISU", "Nadpisać ten zapis?", "FILTROWANIE ANIZOTROPOWE", "WŁĄCZ DODATKOWE CIENIE", "USUŃ", "Usunąć ten zapis?", "WOLUMETRYCZNA LATARKA JOELA", "Wył.", "Niska", "Średnia", "Wysoka"}},
+    {"¿Abandonar el juego?", {"CONFIGURACIÓN DE PC", "MODO DE PANTALLA", "VSYNC", "LÍMITE DE FPS", "ANTIALIASING", "INTENSIDAD DE NITIDEZ", "INDICADOR DE RENDIMIENTO", "SENSIBILIDAD DEL MOUSE", "SENSIBILIDAD AL APUNTAR (MOUSE)", "SENSIBILIDAD PROPIA CON MIRA", "SENSIBILIDAD CON MIRA (MOUSE)", "VELOCIDAD VERTICAL DEL MOUSE", "INVERTIR MOUSE (VERTICAL)", "VIBRACIÓN DEL CONTROL", "MÁS CONFIGURACIÓN DE PC...", "Ventana", "Sin bordes", "Pantalla completa", "Nueva partida guardada", "CONTINUAR SIN GUARDAR", "¿Sobrescribir esta partida guardada?", "FILTRADO ANISOTRÓPICO", "ACTIVAR SOMBRAS ADICIONALES", "BORRAR", "¿Borrar esta partida guardada?", "LINTERNA VOLUMÉTRICA DE JOEL", "Desactivada", "Baja", "Media", "Alta"}},
+    {"Sair do jogo?", {"CONFIGURAÇÕES DE PC", "MODO DE EXIBIÇÃO", "VSYNC", "LIMITE DE FPS", "ANTISSERRILHAMENTO", "INTENSIDADE DA NITIDEZ", "OVERLAY DE DESEMPENHO", "SENSIBILIDADE DO MOUSE", "SENSIBILIDADE DA MIRA (MOUSE)", "SENSIBILIDADE PRÓPRIA DA LUNETA", "SENSIBILIDADE DA LUNETA (MOUSE)", "VELOCIDADE VERTICAL DO MOUSE", "INVERTER MOUSE (VERTICAL)", "VIBRAÇÃO DO CONTROLE", "MAIS CONFIGURAÇÕES DE PC...", "Janela", "Janela sem bordas", "Tela cheia", "Novo jogo salvo", "CONTINUAR SEM SALVAR", "Sobrescrever este jogo salvo?", "FILTRAGEM ANISOTRÓPICA", "ATIVAR SOMBRAS EXTRAS", "EXCLUIR", "Excluir este jogo salvo?", "LANTERNA VOLUMÉTRICA DO JOEL", "Desligado", "Baixo", "Médio", "Alto"}},
+    {"Έξοδος από το παιχνίδι;", {"ΡΥΘΜΙΣΕΙΣ PC", "ΛΕΙΤΟΥΡΓΙΑ ΟΘΟΝΗΣ", "VSYNC", "ΟΡΙΟ FPS", "ΕΞΟΜΑΛΥΝΣΗ ΑΚΜΩΝ", "ΕΝΤΑΣΗ ΟΞΥΤΗΤΑΣ", "ΕΝΔΕΙΞΗ ΑΠΟΔΟΣΗΣ", "ΕΥΑΙΣΘΗΣΙΑ ΠΟΝΤΙΚΙΟΥ", "ΕΥΑΙΣΘ. ΣΤΟΧΕΥΣΗΣ (ΠΟΝΤΙΚΙ)", "ΞΕΧΩΡΙΣΤΗ ΕΥΑΙΣΘ. ΔΙΟΠΤΡΑΣ", "ΕΥΑΙΣΘ. ΔΙΟΠΤΡΑΣ (ΠΟΝΤΙΚΙ)", "ΚΑΤΑΚΟΡΥΦΗ ΤΑΧΥΤΗΤΑ ΠΟΝΤΙΚΙΟΥ", "ΑΝΤΙΣΤΡΟΦΗ ΠΟΝΤΙΚΙΟΥ (ΚΑΘΕΤΑ)", "ΔΟΝΗΣΗ ΧΕΙΡΙΣΤΗΡΙΟΥ", "ΠΕΡΙΣΣΟΤΕΡΕΣ ΡΥΘΜΙΣΕΙΣ PC...", "Παράθυρο", "Χωρίς περίγραμμα", "Πλήρης οθόνη", "Νέα αποθήκευση", "ΣΥΝΕΧΕΙΑ ΧΩΡΙΣ ΑΠΟΘΗΚΕΥΣΗ", "Αντικατάσταση αυτής της αποθήκευσης;", "ΑΝΙΣΟΤΡΟΠΙΚΟ ΦΙΛΤΡΑΡΙΣΜΑ", "ΕΝΕΡΓΟΠΟΙΗΣΗ ΠΡΟΣΘΕΤΩΝ ΣΚΙΩΝ", "ΔΙΑΓΡΑΦΗ", "Διαγραφή αυτής της αποθήκευσης;", "ΔΕΣΜΗ ΦΑΚΟΥ ΤΟΥ ΤΖΟΕΛ", "Ανενεργό", "Χαμηλό", "Μεσαίο", "Υψηλό"}},
+    {"Odejít ze hry?", {"NASTAVENÍ PC", "REŽIM ZOBRAZENÍ", "VSYNC", "OMEZENÍ SNÍMKOVÉ FREKVENCE", "VYHLAZOVÁNÍ HRAN", "SÍLA ZOSTŘENÍ", "UKAZATEL VÝKONU", "CITLIVOST MYŠI", "CITLIVOST MYŠI PŘI MÍŘENÍ", "VLASTNÍ CITLIVOST S OPTIKOU", "CITLIVOST MYŠI S OPTIKOU", "SVISLÁ RYCHLOST MYŠI", "OBRÁTIT MYŠ (SVISLE)", "VIBRACE OVLADAČE", "DALŠÍ NASTAVENÍ PC...", "Okno", "Bez okrajů", "Celá obrazovka", "Nová uložená pozice", "POKRAČOVAT BEZ ULOŽENÍ", "Přepsat tuto uloženou pozici?", "ANIZOTROPNÍ FILTROVÁNÍ", "ZAPNOUT DALŠÍ STÍNY", "VYMAZAT", "Smazat tuto uloženou pozici?", "OBJEMOVÉ SVĚTLO JOELOVY BATERKY", "Vypnuto", "Nízké", "Střední", "Vysoké"}},
+    {"Oyundan çıkılsın mı?", {"PC AYARLARI", "EKRAN MODU", "VSYNC", "KARE HIZI SINIRI", "KENAR YUMUŞATMA", "KESKİNLEŞTİRME GÜCÜ", "PERFORMANS GÖSTERGESİ", "FARE HASSASİYETİ", "NİŞAN ALIRKEN FARE HASSASİYETİ", "AYRI DÜRBÜN HASSASİYETİ", "DÜRBÜNLE FARE HASSASİYETİ", "FARE DİKEY HIZI", "FAREYİ TERS ÇEVİR (DİKEY)", "KUMANDA TİTREŞİMİ", "DAHA FAZLA PC AYARI...", "Pencere", "Kenarlıksız", "Tam ekran", "Yeni kayıt", "KAYDETMEDEN DEVAM ET", "Bu kayıt üzerine yazılsın mı?", "ANİZOTROPİK FİLTRELEME", "EK GÖLGELERİ ETKİNLEŞTİR", "SİL", "Bu kayıt silinsin mi?", "JOEL’İN FENER IŞIĞI", "Kapalı", "Düşük", "Orta", "Yüksek"}},
 };
 enum { LANGUAGE_COUNT = sizeof(languages) / sizeof(languages[0]) };
 
+/* The post-processing section (26 Nov 2026, src/runtime_post_effects.h): its header and the
+ * effects' names, in the order of languages[] (characters checked the same way; the Japanese has
+ * no 被 or 筋, the Korean no 룸, the Chinese no 斑, 糊 or 耀, the Russian no Ъ). */
+enum { POST_TEXT_TITLE, POST_TEXT_FIRST, POST_TEXT_COUNT = POST_TEXT_FIRST + 8 };
+static const char *const post_texts[][POST_TEXT_COUNT] = {
+    {"POST-PROCESSING", "MOTION BLUR", "DEPTH OF FIELD", "BLOOM", "LENS FLARE", "LIGHT SHAFTS", "VIGNETTE", "FILM GRAIN", "COLOR GRADING"},
+    {"POST-TRAITEMENT", "FLOU DE MOUVEMENT", "PROFONDEUR DE CHAMP", "BLOOM", "REFLETS D'OBJECTIF", "RAYONS DE LUMIÈRE", "VIGNETTAGE", "GRAIN DE PELLICULE", "ÉTALONNAGE DES COULEURS"},
+    {"POST-ELABORAZIONE", "SFOCATURA DI MOVIMENTO", "PROFONDITÀ DI CAMPO", "BLOOM", "RIFLESSI DELL'OBIETTIVO", "RAGGI DI LUCE", "VIGNETTATURA", "GRANA DELLA PELLICOLA", "CORREZIONE COLORE"},
+    {"NACHBEARBEITUNG", "BEWEGUNGSUNSCHÄRFE", "TIEFENSCHÄRFE", "BLOOM", "LINSENREFLEXE", "LICHTSTRAHLEN", "VIGNETTIERUNG", "FILMKORN", "FARBKORREKTUR"},
+    {"POSPROCESADO", "DESENFOQUE DE MOVIMIENTO", "PROFUNDIDAD DE CAMPO", "RESPLANDOR", "DESTELLOS DE LENTE", "RAYOS DE LUZ", "VIÑETA", "GRANO DE PELÍCULA", "CORRECCIÓN DE COLOR"},
+    {"POST-PROCESSING", "MOTION BLUR", "DEPTH OF FIELD", "BLOOM", "LENS FLARE", "LIGHT SHAFTS", "VIGNETTE", "FILM GRAIN", "COLOUR GRADING"},
+    {"EFTERBEHANDLING", "BEVÆGELSESSLØRING", "DYBDESKARPHED", "BLOOM", "LINSEREFLEKSER", "LYSSTRÅLER", "VIGNETTERING", "FILMKORN", "FARVEKORRIGERING"},
+    {"PÓS-PROCESSAMENTO", "DESFOCAGEM DE MOVIMENTO", "PROFUNDIDADE DE CAMPO", "BLOOM", "REFLEXOS DA LENTE", "FEIXES DE LUZ", "VINHETA", "GRÃO DE PELÍCULA", "CORREÇÃO DE COR"},
+    {"NABEWERKING", "BEWEGINGSONSCHERPTE", "SCHERPTEDIEPTE", "BLOOM", "LENSFLARES", "LICHTSTRALEN", "VIGNETTERING", "FILMKORREL", "KLEURCORRECTIE"},
+    {"ポストプロセス", "モーションブラー", "デプス・オブ・フィールド", "ブルーム", "レンズフレア", "ライトシャフト", "ビネット", "フィルムグレイン", "カラーグレーディング"},
+    {"후처리", "모션 블러", "피사계 심도", "빛 번짐", "렌즈 플레어", "빛줄기", "비네트", "필름 그레인", "색 보정"},
+    {"JÄLKIKÄSITTELY", "LIIKESUMENNUS", "SYVÄTERÄVYYS", "HEHKU", "LINSSIHEIJASTUKSET", "VALOKEILAT", "VINJETOINTI", "FILMIRAKEISUUS", "VÄRIKORJAUS"},
+    {"ETTERBEHANDLING", "BEVEGELSESUSKARPHET", "DYBDESKARPHET", "BLOOM", "LINSEREFLEKSER", "LYSSTRÅLER", "VIGNETTERING", "FILMKORN", "FARGEKORRIGERING"},
+    {"EFTERBEHANDLING", "RÖRELSEOSKÄRPA", "SKÄRPEDJUP", "BLOOM", "LINSREFLEXER", "LJUSSTRÅLAR", "VINJETTERING", "FILMKORN", "FÄRGKORRIGERING"},
+    {"後製處理", "動態殘影", "景深", "光暈", "鏡頭閃光", "光束", "暈影", "底片顆粒", "色彩調整"},
+    {"ПОСТОБРАБОТКА", "РАЗМЫТИЕ В ДВИЖЕНИИ", "ГЛУБИНА РЕЗКОСТИ", "СВЕЧЕНИЕ", "БЛИКИ ЛИНЗЫ", "СВЕТОВЫЕ ЛУЧИ", "ВИНЬЕТКА", "ЗЕРНИСТОСТЬ ПЛЕНКИ", "ЦВЕТОКОРРЕКЦИЯ"},
+    {"POSTPROCESSING", "ROZMYCIE RUCHU", "GŁĘBIA OSTROŚCI", "POŚWIATA", "ODBLASKI OBIEKTYWU", "SNOPY ŚWIATŁA", "WINIETA", "ZIARNO FILMOWE", "KOREKCJA KOLORÓW"},
+    {"POSPROCESAMIENTO", "DESENFOQUE DE MOVIMIENTO", "PROFUNDIDAD DE CAMPO", "RESPLANDOR", "DESTELLOS DE LENTE", "RAYOS DE LUZ", "VIÑETA", "GRANO DE PELÍCULA", "CORRECCIÓN DE COLOR"},
+    {"PÓS-PROCESSAMENTO", "DESFOQUE DE MOVIMENTO", "PROFUNDIDADE DE CAMPO", "BLOOM", "REFLEXO DE LENTE", "FEIXES DE LUZ", "VINHETA", "GRANULAÇÃO DE FILME", "CORREÇÃO DE COR"},
+    {"ΜΕΤΑΕΠΕΞΕΡΓΑΣΙΑ", "ΘΟΛΩΣΗ ΚΙΝΗΣΗΣ", "ΒΑΘΟΣ ΠΕΔΙΟΥ", "ΛΑΜΨΗ", "ΑΝΤΑΝΑΚΛΑΣΕΙΣ ΦΑΚΟΥ", "ΑΚΤΙΝΕΣ ΦΩΤΟΣ", "ΒΙΝΙΕΤΑ", "ΚΟΚΚΟΣ ΦΙΛΜ", "ΔΙΟΡΘΩΣΗ ΧΡΩΜΑΤΩΝ"},
+    {"POSTPROCESING", "ROZMAZÁNÍ POHYBEM", "HLOUBKA OSTROSTI", "ZÁŘE", "ODLESKY OBJEKTIVU", "SVĚTELNÉ PAPRSKY", "VINĚTACE", "FILMOVÉ ZRNO", "KOREKCE BAREV"},
+    {"SON İŞLEME", "HAREKET BULANIKLIĞI", "ALAN DERİNLİĞİ", "PARLAMA", "MERCEK PARLAMASI", "IŞIK HÜZMELERİ", "VİNYET", "FİLM GRENİ", "RENK DÜZENLEME"},
+};
+_Static_assert(sizeof(post_texts) / sizeof(post_texts[0]) == LANGUAGE_COUNT, "a post-processing text per language");
+
+/* The quality rows (29 Nov 2026, src/runtime_gamesettings.h): texture quality and its values
+ * (Low, High), and the object detail distance, in the order of languages[] (characters checked
+ * against each language's text1/<N>.common of update 1.11). */
+enum { QUALITY_TEXT_TEXTURES, QUALITY_TEXT_DETAIL, QUALITY_TEXT_LOW, QUALITY_TEXT_HIGH, QUALITY_TEXT_COUNT };
+static const char *const quality_texts[][QUALITY_TEXT_COUNT] = {
+    {"TEXTURE QUALITY", "OBJECT DETAIL DISTANCE", "Low", "High"},
+    {"QUALITÉ DES TEXTURES", "DISTANCE DES DÉTAILS", "Basse", "Élevée"},
+    {"QUALITÀ TEXTURE", "DISTANZA DETTAGLI OGGETTI", "Bassa", "Alta"},
+    {"TEXTURQUALITÄT", "DETAILDISTANZ DER OBJEKTE", "Niedrig", "Hoch"},
+    {"CALIDAD DE TEXTURAS", "DISTANCIA DE DETALLE", "Baja", "Alta"},
+    {"TEXTURE QUALITY", "OBJECT DETAIL DISTANCE", "Low", "High"},
+    {"TEKSTURKVALITET", "DETALJEAFSTAND FOR OBJEKTER", "Lav", "Høj"},
+    {"QUALIDADE DAS TEXTURAS", "DISTÂNCIA DE DETALHE", "Baixa", "Alta"},
+    {"TEXTUURKWALITEIT", "DETAILAFSTAND VAN OBJECTEN", "Laag", "Hoog"},
+    {"テクスチャ品質", "オブジェクトの詳細距離", "低", "高"},
+    {"텍스처 품질", "사물 디테일 거리", "낮음", "높음"},
+    {"TEKSTUURIEN LAATU", "YKSITYISKOHTIEN ETÄISYYS", "Matala", "Korkea"},
+    {"TEKSTURKVALITET", "DETALJAVSTAND FOR OBJEKTER", "Lav", "Høy"},
+    {"TEXTURKVALITET", "DETALJAVSTÅND FÖR OBJEKT", "Låg", "Hög"},
+    {"材質品質", "物件細節距離", "低", "高"},
+    {"КАЧЕСТВО ТЕКСТУР", "ДАЛЬНОСТЬ ДЕТАЛИЗАЦИИ", "Низкое", "Высокое"},
+    {"JAKOŚĆ TEKSTUR", "ZASIĘG SZCZEGÓŁÓW OBIEKTÓW", "Niska", "Wysoka"},
+    {"CALIDAD DE TEXTURAS", "DISTANCIA DE DETALLE", "Baja", "Alta"},
+    {"QUALIDADE DAS TEXTURAS", "DISTÂNCIA DE DETALHES", "Baixa", "Alta"},
+    {"ΠΟΙΟΤΗΤΑ ΥΦΩΝ", "ΑΠΟΣΤΑΣΗ ΛΕΠΤΟΜΕΡΕΙΩΝ", "Χαμηλή", "Υψηλή"},
+    {"KVALITA TEXTUR", "VZDÁLENOST DETAILŮ OBJEKTŮ", "Nízká", "Vysoká"},
+    {"DOKU KALİTESİ", "NESNE DETAY MESAFESİ", "Düşük", "Yüksek"},
+};
+_Static_assert(sizeof(quality_texts) / sizeof(quality_texts[0]) == LANGUAGE_COUNT, "a quality text per language");
+
+/* A row's name from post_texts. */
+#define POST_NAME 0x100
+/* A row's name from quality_texts. */
+#define QUALITY_NAME 0x200
 /* Sliders: the setting in percent, from min to max in steps of step. */
 typedef struct {
     Gow3PcRowKind kind;
     int setting; /* GOW3_PC_* (gow3gpu.h), MORE_SETTINGS, or unused */
     uint32_t game_text; /* a header's label */
-    int text; /* TEXT_*: the row's name */
+    int text; /* TEXT_*: the row's name; POST_NAME + n: post_texts[][n]; QUALITY_NAME + n: quality_texts[][n] */
     int min, max, step;
 } RowDef;
 static const RowDef defs[] = {
@@ -64,8 +129,21 @@ static const RowDef defs[] = {
     {GOW3_PC_ROW_LIST, GOW3_PC_FPS_LIMIT, 0, TEXT_FPS_LIMIT, 0, 0, 0},
     {GOW3_PC_ROW_LIST, GOW3_PC_ANTI_ALIASING, 0, TEXT_ANTI_ALIASING, 0, 0, 0},
     {GOW3_PC_ROW_LIST, GOW3_PC_ANISOTROPIC_FILTER, 0, TEXT_ANISOTROPIC, 0, 0, 0},
+    {GOW3_PC_ROW_LIST, GOW3_PC_TEXTURE_QUALITY, 0, QUALITY_NAME + QUALITY_TEXT_TEXTURES, 0, 0, 0},
+    {GOW3_PC_ROW_SLIDER, GOW3_PC_DETAIL_DISTANCE, 0, QUALITY_NAME + QUALITY_TEXT_DETAIL, 100, 400, 25},
     {GOW3_PC_ROW_SLIDER, GOW3_PC_SHARPENING, 0, TEXT_SHARPENING, 0, 100, 5},
     {GOW3_PC_ROW_TOGGLE, GOW3_PC_PERF_OVERLAY, 0, TEXT_PERF_OVERLAY, 0, 0, 0},
+    {GOW3_PC_ROW_TOGGLE, GOW3_PC_FIRE_SHADOWS, 0, TEXT_FIRE_SHADOWS, 0, 0, 0},
+    {GOW3_PC_ROW_LIST, GOW3_PC_VOLUMETRIC_FLASHLIGHT, 0, TEXT_FLASHLIGHT, 0, 0, 0},
+    {GOW3_PC_ROW_HEADER, 0, 0, POST_NAME + POST_TEXT_TITLE, 0, 0, 0},
+    {GOW3_PC_ROW_TOGGLE, GOW3_PC_POST_FIRST + 0, 0, POST_NAME + POST_TEXT_FIRST + 0, 0, 0, 0},
+    {GOW3_PC_ROW_TOGGLE, GOW3_PC_POST_FIRST + 1, 0, POST_NAME + POST_TEXT_FIRST + 1, 0, 0, 0},
+    {GOW3_PC_ROW_TOGGLE, GOW3_PC_POST_FIRST + 2, 0, POST_NAME + POST_TEXT_FIRST + 2, 0, 0, 0},
+    {GOW3_PC_ROW_TOGGLE, GOW3_PC_POST_FIRST + 3, 0, POST_NAME + POST_TEXT_FIRST + 3, 0, 0, 0},
+    {GOW3_PC_ROW_TOGGLE, GOW3_PC_POST_FIRST + 4, 0, POST_NAME + POST_TEXT_FIRST + 4, 0, 0, 0},
+    {GOW3_PC_ROW_TOGGLE, GOW3_PC_POST_FIRST + 5, 0, POST_NAME + POST_TEXT_FIRST + 5, 0, 0, 0},
+    {GOW3_PC_ROW_TOGGLE, GOW3_PC_POST_FIRST + 6, 0, POST_NAME + POST_TEXT_FIRST + 6, 0, 0, 0},
+    {GOW3_PC_ROW_TOGGLE, GOW3_PC_POST_FIRST + 7, 0, POST_NAME + POST_TEXT_FIRST + 7, 0, 0, 0},
     {GOW3_PC_ROW_HEADER, 0, TEXT_MENU_CONTROLS, TEXT_NONE, 0, 0, 0},
     {GOW3_PC_ROW_SLIDER, GOW3_PC_MOUSE_SENS, 0, TEXT_MOUSE_SENS, 10, 500, 10},
     {GOW3_PC_ROW_SLIDER, GOW3_PC_MOUSE_AIM_SENS, 0, TEXT_MOUSE_AIM_SENS, 10, 500, 10},
@@ -98,7 +176,8 @@ const Gow3PcRow *runtime_menu_pc_rows(unsigned *count) {
     if (env && env[0] == '0') return NULL;
     for (unsigned i = 0; i < ROW_COUNT; ++i)
         rows[i] = (Gow3PcRow){defs[i].kind,
-                              defs[i].kind == GOW3_PC_ROW_HEADER ? defs[i].game_text : GOW3_MENU_PC_ROW_LABEL + i,
+                              defs[i].kind == GOW3_PC_ROW_HEADER && defs[i].game_text ? defs[i].game_text
+                                                                                       : GOW3_MENU_PC_ROW_LABEL + i,
                               GOW3_MENU_PC_OPTION + i};
     *count = ROW_COUNT;
     return rows;
@@ -131,9 +210,16 @@ const char *runtime_menu_pc_text(Gow3TextLookup lookup, void *table, uint32_t si
      * WITHOUT SAVING" while it offers that (runtime_menu_saves.c). */
     if (sid == GOW3_MENU_TEXT_SUBTITLES_ON || sid == GOW3_MENU_TEXT_SUBTITLES_OFF)
         return runtime_menu_saves_no_save_offered() ? languages[language].texts[TEXT_NO_SAVE] : NULL;
+    /* The Triangle prompt: the cinematics' COMMENTARY ON/OFF, on the save list "DELETE" (the game's
+     * own word, in capitals) while the shown row is a save; and the question before deleting. */
+    if (sid == GOW3_MENU_TEXT_COMMENTARY_ON || sid == GOW3_MENU_TEXT_COMMENTARY_OFF)
+        return runtime_menu_saves_delete_offered() ? languages[language].texts[TEXT_DELETE] : NULL;
+    if (sid == GOW3_MENU_SAVES_DELETE_TEXT) return languages[language].texts[TEXT_DELETE_ASK];
     if (sid < GOW3_MENU_PC_ROW_LABEL || sid >= GOW3_MENU_PC_ROW_LABEL + ROW_COUNT) return NULL;
     const RowDef *def = &defs[sid - GOW3_MENU_PC_ROW_LABEL];
     if (def->text == TEXT_NONE) return NULL;
+    if (def->text >= QUALITY_NAME) return quality_texts[language][def->text - QUALITY_NAME];
+    if (def->text >= POST_NAME) return post_texts[language][def->text - POST_NAME];
     return languages[language].texts[def->text];
 }
 
@@ -164,9 +250,17 @@ static ABI const char *list_label(void *self, int index) {
     const int row = row_of_value((const void *)(uintptr_t)gow3_menu_u64((unsigned char *)self + GOW3_BINDING_VALUE));
     if (row < 0) return "";
     const int setting = defs[row].setting;
+    if (setting == GOW3_PC_VOLUMETRIC_FLASHLIGHT) {
+        const int language = atomic_load(&last_language);
+        return index >= 0 && index < 4 ? languages[language].texts[TEXT_FLASHLIGHT_OFF + index] : "";
+    }
     if (setting == GOW3_PC_DISPLAY_MODE) {
         const int language = atomic_load(&last_language);
         return index >= 0 && index < 3 ? languages[language].texts[TEXT_WINDOWED + index] : "";
+    }
+    if (setting == GOW3_PC_TEXTURE_QUALITY) {
+        const int language = atomic_load(&last_language);
+        return index >= 0 && index < 2 ? quality_texts[language][QUALITY_TEXT_LOW + index] : "";
     }
     /* Anti-aliasing and anisotropic filtering off: the game's own Off ("Desligado"). */
     void *table = atomic_load(&last_table);
@@ -268,4 +362,72 @@ const char *runtime_menu_pc_game_text(uint32_t sid) {
 
 const char *runtime_menu_pc_new_save_text(void) {
     return languages[atomic_load(&last_language)].texts[TEXT_NEW_SAVE];
+}
+
+/* --- Scrolling (runtime_menu_pc.h) ----------------------------------------------------------- */
+float runtime_menu_pc_scroll_for(const float *heights, unsigned count, int focused, float scroll, unsigned char *visible) {
+    float total = 0;
+    for (unsigned i = 0; i < count; ++i) total += heights[i];
+    const float view = (float)RUNTIME_MENU_PC_VIEW;
+    if (focused >= 0 && (unsigned)focused < count) {
+        float top = 0;
+        for (int i = 0; i < focused; ++i) top += heights[i];
+        const float bottom = top + heights[focused];
+        /* Going up: the section's header (and a spacer) above the row shows with it. */
+        float shown_top = top;
+        for (int i = focused - 1; count == ROW_COUNT && i >= 0 && i >= focused - 2; --i) {
+            if (defs[i].kind != GOW3_PC_ROW_HEADER && defs[i].kind != GOW3_PC_ROW_SPACER) break;
+            shown_top -= heights[i];
+        }
+        if (shown_top < scroll) scroll = shown_top;
+        if (bottom > scroll + view) scroll = bottom - view;
+    }
+    if (scroll > total - view) scroll = total - view;
+    if (scroll < 0) scroll = 0;
+    float y = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        visible[i] = y >= scroll - 0.5f && y + heights[i] <= scroll + view + 0.5f;
+        y += heights[i];
+    }
+    return scroll;
+}
+
+ABI uint32_t runtime_menu_pc_scroll(unsigned char *page, uint32_t y_bits) {
+    enum { PAGE_HASH = 0x10, PAGE_ROW_COUNT = 0xac, PAGE_ROWS = 0xb0, ROW_FOCUSED = 0x8, ROW_POSITION = 0xa0,
+           ROW_RECT = 0x90, MAX = 64 };
+    static float scroll;
+    static unsigned char *scrolled_page;
+    if (!page || gow3_menu_u32(page + PAGE_HASH) != GOW3_MENU_PC_PAGE) return y_bits;
+    const int32_t count = (int32_t)gow3_menu_u32(page + PAGE_ROW_COUNT);
+    const unsigned char *list = (const unsigned char *)(uintptr_t)gow3_menu_u64(page + PAGE_ROWS);
+    if (count <= 0 || count > MAX || !list) return y_bits;
+    if (page != scrolled_page) { /* opened again: from the top */
+        scrolled_page = page;
+        scroll = 0;
+    }
+    float heights[MAX];
+    unsigned char visible[MAX];
+    unsigned char *row_at[MAX];
+    int focused = -1;
+    for (int i = 0; i < count; ++i) {
+        row_at[i] = (unsigned char *)(uintptr_t)gow3_menu_u64(list + 8 * (unsigned)i);
+        if (!row_at[i]) return y_bits;
+        memcpy(&heights[i], row_at[i] + ROW_RECT + 12, 4);
+        if (!(heights[i] > 0 && heights[i] < 200)) heights[i] = 0;
+        if (gow3_menu_u32(row_at[i] + ROW_FOCUSED) == 1) focused = i;
+    }
+    scroll = runtime_menu_pc_scroll_for(heights, (unsigned)count, focused, scroll, visible);
+    for (int i = 0; i < count; ++i) {
+        unsigned char *position = (unsigned char *)(uintptr_t)gow3_menu_u64(row_at[i] + ROW_POSITION);
+        if (visible[i] || !position) continue;
+        float x;
+        memcpy(&x, position, 4);
+        x += 10000.0f; /* off the screen; the layout sets the position again every frame */
+        memcpy(position, &x, 4);
+    }
+    float y;
+    memcpy(&y, &y_bits, 4);
+    y -= scroll;
+    memcpy(&y_bits, &y, 4);
+    return y_bits;
 }

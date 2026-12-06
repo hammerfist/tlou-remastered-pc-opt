@@ -36,6 +36,7 @@
 #include "core/memory.h"
 #include "core/platform.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/amdgpu/gow3_phase0.h"
 #include "gow3_write_log.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderdoc.h"
@@ -1932,6 +1933,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
             g_gfx_opcode.store(static_cast<u32>(opcode), std::memory_order_relaxed);
+            Gow3Phase0::NotePacket(0, opcode, header);
             ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, &pipe_dirty);
             // DmaData to 0x3022C does nothing here (skipped below): no need to wait.
             if (rasterizer && !PipelinedOpcode(opcode) &&
@@ -2786,6 +2788,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
 
         const PM4ItOpcode opcode = header->type3.opcode;
+        Gow3Phase0::NotePacket(vqid + 1, opcode, header);
 
         // gow3: compute work uses the caches, so the draw recording thread runs dry first. Not for
         // no-ops and register writes (per-queue compute state, or SH registers the draw packets
@@ -3159,6 +3162,7 @@ Liverpool::CmdBuffer Liverpool::CopyCmdBuffers(std::span<const u32> dcb, std::sp
 }
 
 void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
+    Gow3Phase0::NoteSubmit(true);
     auto& queue = mapped_queues[GfxQueueId];
     g_last_gfx_submit_ns.store(SteadyNs(), std::memory_order_release);
     static const bool wait_done_test = std::getenv("GOW3_GFX_WAIT_SUBMIT_DONE_MS") != nullptr;
@@ -3212,6 +3216,7 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
 }
 
 void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
+    Gow3Phase0::NoteSubmit(false);
     ASSERT_MSG(gnm_vqid > 0 && gnm_vqid < NumTotalQueues, "Invalid virtual ASC queue index");
     auto& queue = mapped_queues[gnm_vqid];
     ScanForPrecompile(gnm_vqid, acb);

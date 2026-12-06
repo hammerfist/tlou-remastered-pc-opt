@@ -18,6 +18,7 @@
 #include <xxhash.h>
 #include "video_core/renderer_vulkan/ui_composition.h"
 #include "gow3_toggles.h"
+#include "gow3_settings.h"
 #include "gow3_watch_range.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
 #include "common/debug.h"
@@ -36,6 +37,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/amdgpu/gow3_phase0.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "gow3_threads.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -46,6 +48,7 @@
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "gow3_prompts.h"
+#include "gow3_loading.h"
 
 namespace Vulkan {
 
@@ -1844,6 +1847,10 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             buffer_cache.IsRegionGpuModified(address, size) || PendingWriteOverlaps(address, size)) {
             continue;
         }
+        Gow3Phase0::NoteRange(address, size, Gow3Phase0::ConstantCopy);
+        if (Gow3Phase0::On()) {
+            Gow3Stats::constant_copy_bytes.fetch_add(size, std::memory_order_relaxed);
+        }
         copy(index, nullptr, address, size);
     }
 }
@@ -2017,12 +2024,65 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     return true;
 }
 
+// gow3 28 Nov 2026 diagnostics (GOW3_STAGEB_PHASES=1, printed with the GOW3_FRAME_STATS
+// "Draw pipe" line): where stage B's cycles go, to split it between two threads.
+namespace {
+struct StageBPhases {
+    enum : u32 { Task, Special, Draw, DrawBind, Dispatch, DispatchBind, Indirect, BufferBind, BarrierTrack, Count };
+    alignas(64) std::array<std::atomic<u64>, Count> cycles{};
+    std::array<std::atomic<u64>, Count> counts{};
+    /// Tasks by function: a few slots, first come (stage B only writes them).
+    static constexpr u32 TaskSlots = 24;
+    std::array<std::atomic<u64>, TaskSlots> task_fn{}, task_cycles{}, task_counts{};
+    void AddTask(u64 fn, u64 spent) {
+        for (u32 i = 0; i < TaskSlots; ++i) {
+            u64 seen = task_fn[i].load(std::memory_order_relaxed);
+            if (seen == 0) {
+                task_fn[i].store(fn, std::memory_order_relaxed);
+                seen = fn;
+            }
+            if (seen == fn) {
+                task_cycles[i].fetch_add(spent, std::memory_order_relaxed);
+                task_counts[i].fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+};
+StageBPhases g_phases;
+bool StageBPhasesOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("GOW3_STAGEB_PHASES");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+struct PhaseTimer {
+    u32 phase;
+    u64 start;
+    explicit PhaseTimer(u32 phase_) : phase{phase_}, start{StageBPhasesOn() ? __rdtsc() : 0} {}
+    ~PhaseTimer() {
+        if (start) {
+            g_phases.cycles[phase].fetch_add(__rdtsc() - start, std::memory_order_relaxed);
+            g_phases.counts[phase].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+};
+} // namespace
+
 void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     auto& self = *static_cast<Rasterizer*>(context);
     if (*reinterpret_cast<const PacketKind*>(data) == PacketKind::Task) {
         const auto& task = *reinterpret_cast<const TaskPacket*>(data);
         g_wait_owner = reinterpret_cast<const void*>(task.task);
+        const u64 task_start = StageBPhasesOn() ? __rdtsc() : 0;
         task.task(self, data + sizeof(TaskPacket));
+        if (task_start) {
+            const u64 spent = __rdtsc() - task_start;
+            g_phases.cycles[StageBPhases::Task].fetch_add(spent, std::memory_order_relaxed);
+            g_phases.counts[StageBPhases::Task].fetch_add(1, std::memory_order_relaxed);
+            g_phases.AddTask(reinterpret_cast<u64>(task.task), spent);
+        }
         g_wait_owner = nullptr;
         return;
     }
@@ -2128,6 +2188,11 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
     stage_regs = &regs;
     self.pipe_cb_extent = packet.cb_extent;
     self.pipe_db_extent = packet.db_extent;
+    const u32 phase = packet.kind == PacketKind::Special ? StageBPhases::Special
+                      : cs                                ? StageBPhases::Dispatch
+                      : indirect                          ? StageBPhases::Indirect
+                                                          : StageBPhases::Draw;
+    PhaseTimer phase_timer{phase};
     if (packet.kind == PacketKind::Special) {
         // A draw FilterDraw handles (fast clear elimination, resolve, depth copy, skip).
         FrameCapture::Poll();
@@ -2210,6 +2275,29 @@ void Rasterizer::PrintPipeStats() {
         }
     }
     std::printf("\n");
+    if (StageBPhasesOn()) {
+        static constexpr const char* names[] = {"tasks", "special", "draws", "draw binds",
+                                                "dispatches", "dispatch binds", "indirect",
+                                                "buffer binds (all)", "barrier tracking (resets)"};
+        std::printf("  stage B phases (%% of time, count/s, us each):");
+        for (u32 i = 0; i < StageBPhases::Count; ++i) {
+            const u64 c = g_phases.cycles[i].exchange(0, std::memory_order_relaxed);
+            const u64 n = g_phases.counts[i].exchange(0, std::memory_order_relaxed);
+            const double us = n ? c / double(n) / (cycles / seconds / 1e6) : 0.0;
+            std::printf(" %s %.1f%% %.0f/s %.2fus;", names[i], 100.0 * c / cycles, n / seconds, us);
+        }
+        std::printf("\n  stage B tasks (exe offset, %% of time, count/s):");
+        for (u32 i = 0; i < StageBPhases::TaskSlots; ++i) {
+            const u64 fn = g_phases.task_fn[i].load(std::memory_order_relaxed);
+            const u64 c = g_phases.task_cycles[i].exchange(0, std::memory_order_relaxed);
+            const u64 n = g_phases.task_counts[i].exchange(0, std::memory_order_relaxed);
+            if (fn && c * 500 > cycles) {
+                std::printf(" %#llx %.1f%% %.0f/s;", static_cast<unsigned long long>(fn - 0x140000000ull),
+                            100.0 * c / cycles, n / seconds);
+            }
+        }
+        std::printf("\n");
+    }
     drain_sites.clear();
     draw_pipe->drains_by_reason = {};
     window = now;
@@ -2250,20 +2338,69 @@ void Rasterizer::MaybeSubmitEarly() {
     // (as EndSubmission), so this thread does not wait for it. Off on AMD, where it was slower in
     // the Bloodborne port (RX 9070 XT: 106 -> 90 FPS). GOW3_EARLY_SUBMIT=1 on, =force also on
     // AMD, =0 off.
-    static const bool enabled = [this] {
+    // gow3 5 Dec 2026: =idle sends what is recorded only when the GPU has finished everything
+    // it was given (GTX 1050 Ti: the timed parts gained ~1.3 FPS at the university and in
+    // Pittsburgh but lost ~3 FPS on the suburbs walk; the title menu left the GPU idle ~1.9 ms
+    // every second frame after the game's end of submission). The default since then, except on
+    // AMD (where the timed parts were slower): main menu 56.7 -> 58.3 FPS, university 34.3 ->
+    // 35.2, Pittsburgh 40.3 -> 41.5, the suburbs walk unchanged.
+    enum class EarlyMode { Off, Timed, Idle };
+    static const EarlyMode mode = [this] {
         const char* env = std::getenv("GOW3_EARLY_SUBMIT");
-        if (!env || (env[0] != '1' && std::strcmp(env, "force") != 0)) {
-            return false;
+        const bool amd = instance.GetVendorID() == 0x1002;
+        if ((env && std::strcmp(env, "idle") == 0) || (!env && !amd)) {
+            std::printf("Early submit: what is recorded goes to the GPU when it has run out of "
+                        "work (at least 48 draws and 1 ms apart; GOW3_EARLY_SUBMIT=0 off)\n");
+            return EarlyMode::Idle;
         }
-        if (instance.GetVendorID() == 0x1002 && std::strcmp(env, "force") != 0) {
+        if (!env || (env[0] != '1' && std::strcmp(env, "force") != 0)) {
+            return EarlyMode::Off;
+        }
+        if (amd && std::strcmp(env, "force") != 0) {
             std::printf("Early submit: off on AMD (slower there; GOW3_EARLY_SUBMIT=force turns it "
                         "on)\n");
-            return false;
+            return EarlyMode::Off;
         }
         std::printf("Early submit: the frame goes to the GPU in parts (every 1 ms and 48 draws)\n");
-        return true;
+        return EarlyMode::Timed;
     }();
-    if (!enabled) {
+    if (mode == EarlyMode::Off) {
+        return;
+    }
+    if (mode == EarlyMode::Idle) {
+        // Draws recorded since the last submission of any kind (the tick moves when the
+        // recording thread submits), and a look at the GPU at most every 100 us: reading the
+        // timeline semaphore is a driver call. Parts as large as the timed mode's: with 16 draws
+        // the GPU ran dry ~400-600 times a second at the university and in Pittsburgh, and the
+        // many small submissions cost what they gained.
+        constexpr u32 MinIdleDraws = 48;
+        constexpr auto MinTime = std::chrono::microseconds(1000);
+        constexpr auto CheckEvery = std::chrono::microseconds(100);
+        const u64 tick = scheduler.CurrentTick();
+        if (tick != early_counted_tick) {
+            early_counted_tick = tick;
+            draws_since_submit = 0;
+        }
+        if (++draws_since_submit < MinIdleDraws) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - early_last_check < CheckEvery) {
+            return;
+        }
+        if (now - last_early_submit < MinTime) {
+            return;
+        }
+        early_last_check = now;
+        if (!scheduler.IsFree(tick - 1)) {
+            return;
+        }
+        draws_since_submit = 0;
+        last_early_submit = now;
+        early_submits.fetch_add(1, std::memory_order_relaxed);
+        const u8 unused = 0;
+        RunInOrder([](Rasterizer& rasterizer, const u8*) { rasterizer.Flush(); }, &unused,
+                   sizeof(unused));
         return;
     }
     // At least a millisecond of recording and a few draws per part: each submission costs a
@@ -2513,75 +2650,6 @@ void Rasterizer::OnFrameCompute(const Shader::Info& cs) {
     }
 }
 
-// GOW3_VOL_TRACE=1 (diagnostics): each volumetric light resolve draw (ps ad16e118, ca25dbad):
-// its arguments, viewport, scissor, target and hashes of both stages' user data, 300 lines.
-static void TraceVolumetricResolve(Rasterizer& rasterizer, const GraphicsPipeline* pipeline,
-                                   const AmdGpu::Regs& regs, const u32* indirect_args) {
-    static const bool on = [] {
-        const char* env = std::getenv("GOW3_VOL_TRACE");
-        return env && env[0] == '1';
-    }();
-    const auto* fragment = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-    if (!on || !fragment || (fragment->pgm_hash != 0xad16e118 && fragment->pgm_hash != 0xca25dbad)) {
-        return;
-    }
-    static std::atomic<int> lines{0};
-    static const auto t0 = std::chrono::steady_clock::now();
-    if (lines.fetch_add(1) >= 300) {
-        return;
-    }
-    const auto hash = [](const auto& data) {
-        u64 h = 1469598103934665603ull;
-        for (const u32 v : data) {
-            h = (h ^ v) * 1099511628211ull;
-        }
-        return static_cast<unsigned>(h & 0xFFFFFF);
-    };
-    const auto& vp = regs.viewports[0];
-    const auto& sc = regs.viewport_scissors[0];
-    static const double after = [] {
-        const char* env = std::getenv("GOW3_VOL_TRACE_AFTER");
-        return env ? std::atof(env) : 0.0;
-    }();
-    if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() <
-        after) {
-        --lines;
-        return;
-    }
-    std::string args = indirect_args ? std::string(" indirect") : std::string(" direct");
-    // The resolve's constants (its first buffer, words 0-127): all of them, the light's color
-    // (28-30) and the volume's box (104-117).
-    if (!fragment->buffers.empty() && !fragment->buffers[0].IsSpecial()) {
-        const auto sharp = fragment->buffers[0].GetSharp(*fragment);
-        if (sharp.base_address && sharp.GetSize() >= 512 &&
-            rasterizer.IsMapped(sharp.base_address, 512)) {
-            const auto* w = reinterpret_cast<const u32*>(sharp.base_address);
-            const auto range = [&](size_t from, size_t to) {
-                u64 h = 1469598103934665603ull;
-                for (size_t i = from; i < to; ++i) {
-                    h = (h ^ w[i]) * 1099511628211ull;
-                }
-                return static_cast<unsigned>(h & 0xFFFFFF);
-            };
-            args += fmt::format(" consts {:06x} color {:06x} box {:06x} ({:g} {:g} {:g})",
-                                range(0, 128), range(28, 31), range(104, 118),
-                                std::bit_cast<float>(w[28]), std::bit_cast<float>(w[29]),
-                                std::bit_cast<float>(w[30]));
-        }
-    }
-    const double ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("Volumetric trace draw ps %08llx t=%.1f%s indices %u instances %u viewport "
-                "%.0f,%.0f %.0f,%.0f scissor %u,%u-%u,%u target %#llx ps-ud %06x vs-ud %06x\n",
-                static_cast<unsigned long long>(fragment->pgm_hash), ms, args.c_str(),
-                regs.num_indices, regs.num_instances.NumInstances(), vp.xscale, vp.xoffset,
-                vp.yscale, vp.yoffset, u32(sc.top_left_x), u32(sc.top_left_y),
-                u32(sc.bottom_right_x), u32(sc.bottom_right_y),
-                static_cast<unsigned long long>(regs.color_buffers[0].Address()),
-                hash(regs.ps_program.user_data), hash(regs.vs_program.user_data));
-    std::fflush(stdout);
-}
-
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
     const auto* fragment=pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
@@ -2592,7 +2660,6 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     scheduler.Checkpoint("draw",pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
                          fragment ? fragment->pgm_hash : 0);
-    TraceVolumetricResolve(*this, pipeline, Regs(), nullptr);
     // gow3 21 Oct 2026 diagnostics (a missing carpet), GOW3_MESH_DUMP=<index buffer hex>:
     // for draws of that mesh, the vertex shader's user data and the 16 dwords behind each
     // pointer of its resource table (as floats), once per vertex shader every 10 s, to compare
@@ -2745,7 +2812,11 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // gow3: vertex and index buffers are resolved while the helper binds textures (their
     // commands are recorded after BeginRendering, as before).
     draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
-    const bool bound = BindResources(pipeline);
+    bool bound;
+    {
+        PhaseTimer bind_timer{StageBPhases::DrawBind};
+        bound = BindResources(pipeline);
+    }
     bind_prepared = nullptr; // indirect draws and dispatches bind without prepared sharps
     const bool inputs_resolved = draw_inputs.resolved;
     draw_inputs.pending = false;
@@ -3111,6 +3182,14 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
     }
+    // gow3 28 Nov 2026: the skip list covers indirect draws too (The Last of Us' lights).
+    {
+        const auto* fragment = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (SkippedShader(pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash,
+                          fragment ? fragment->pgm_hash : 0)) {
+            return;
+        }
+    }
     const VAddr count_address = indirect.count;
     const u32 stride = indirect.stride;
     const u32 max_count = indirect.max_count;
@@ -3128,7 +3207,6 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     if (!BindResources(pipeline)) {
         return;
     }
-    TraceVolumetricResolve(*this, pipeline, Regs(), reinterpret_cast<const u32*>(1));
     const auto state = BeginRendering(pipeline);
 
     BindVertexBuffers(pipeline);
@@ -3150,30 +3228,14 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
-    // GOW3_VOL_TRACE=1 (diagnostics): the GPU-written arguments of the volumetric light
-    // resolves' indirect draws (BufferCache::PollPeeks prints them), GOW3_VOL_TRACE_AFTER ms
-    // after the first indirect draw on.
-    if (static const bool vol_trace = [] {
-            const char* env = std::getenv("GOW3_VOL_TRACE");
-            return env && env[0] == '1';
-        }();
-        vol_trace) {
-        const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
-        static const auto t0 = std::chrono::steady_clock::now();
-        static const double after = [] {
-            const char* env = std::getenv("GOW3_VOL_TRACE_AFTER");
-            return env ? std::atof(env) : 0.0;
-        }();
-        const double ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if (ps && (ps->pgm_hash == 0xad16e118 || ps->pgm_hash == 0xca25dbad) && ms >= after) {
-            buffer_cache.PeekGpuBuffer(buffer, base, indirect.args, stride * max_count,
-                                       ps->pgm_hash, 0x55, 0, 0);
-            if (count_address != 0) {
-                buffer_cache.PeekGpuBuffer(count_buffer, count_offset, count_address, 4,
-                                           ps->pgm_hash, 0x56, 0, 0);
-            }
-        }
+
+    // A later dispatch may reuse the arguments while an indirect draw still reads them.
+    runtime.AccessBuffer(buffer, base, stride * max_count, vk::PipelineStageFlagBits2::eDrawIndirect,
+                         vk::AccessFlagBits2::eIndirectCommandRead);
+    if (count_address != 0) {
+        runtime.AccessBuffer(count_buffer, count_offset, sizeof(u32),
+                             vk::PipelineStageFlagBits2::eDrawIndirect,
+                             vk::AccessFlagBits2::eIndirectCommandRead);
     }
 
     // gow3: screen-space (clip disabled) draws into the upscaler's output-size images.
@@ -3196,15 +3258,49 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
         const u32 count = count_address ? *reinterpret_cast<const u32*>(count_address) : 1;
         FrameCapture::Draw(vs ? vs->pgm_hash : 0, ps ? ps->pgm_hash : 0, args[0],
                            std::max(args[1], 1u));
-        char note[200];
+        char note[300];
+        const auto& ib_regs = Regs();
         std::snprintf(note, sizeof(note),
                       "\n  indirect vs %08x ps %08x: args %llx stride %u max %u count@%llx=%u "
-                      "first %u %u %u %u %u",
+                      "first %u %u %u %u %u; ib %#llx n %u%s",
                       u32(vs ? vs->pgm_hash : 0), u32(ps ? ps->pgm_hash : 0),
                       (unsigned long long)indirect.args, stride, max_count,
                       (unsigned long long)count_address, count, args[0], args[1], args[2], args[3],
-                      args[4]);
+                      args[4],
+                      (unsigned long long)(is_indexed ? ib_regs.index_base_address.Address<VAddr>()
+                                                      : 0),
+                      is_indexed ? u32(ib_regs.num_indices) : 0u,
+                      is_indexed ? (ib_regs.index_buffer_type.index_type ==
+                                            AmdGpu::IndexType::Index16
+                                        ? " u16"
+                                        : " u32")
+                                 : "");
         FrameCapture::Note(note);
+        // gow3 28 Nov 2026: depth/stencil state of indirect draws (the lights' stencil passes).
+        const auto& dc = ib_regs.depth_control;
+        const auto& rc = ib_regs.depth_render_control;
+        const auto& sc = ib_regs.stencil_control;
+        const auto& sf = ib_regs.stencil_ref_front;
+        const auto& sb = ib_regs.stencil_ref_back;
+        const auto& pc = ib_regs.polygon_control;
+        char state_note[400];
+        std::snprintf(state_note, sizeof(state_note),
+                      "\n  istate: depth %u write %u func %u bounds %u clear %u | stencil %u "
+                      "backface %u func %u/%u front ref %u mask %u wmask %u opval %u ops f%u zp%u zf%u "
+                      "back ref %u mask %u wmask %u opval %u ops f%u zp%u zf%u clear %u | cull f%u b%u "
+                      "face %u | color on zfail %u off on zpass %u",
+                      u32(dc.depth_enable), u32(dc.depth_write_enable), u32(dc.depth_func),
+                      u32(dc.depth_bounds_enable), u32(rc.depth_clear_enable), u32(dc.stencil_enable),
+                      u32(dc.backface_enable), u32(dc.stencil_ref_func), u32(dc.stencil_bf_func),
+                      u32(sf.stencil_test_val), u32(sf.stencil_mask), u32(sf.stencil_write_mask),
+                      u32(sf.stencil_op_val), u32(sc.stencil_fail_front), u32(sc.stencil_zpass_front),
+                      u32(sc.stencil_zfail_front), u32(sb.stencil_test_val), u32(sb.stencil_mask),
+                      u32(sb.stencil_write_mask), u32(sb.stencil_op_val), u32(sc.stencil_fail_back),
+                      u32(sc.stencil_zpass_back), u32(sc.stencil_zfail_back),
+                      u32(rc.stencil_clear_enable), u32(pc.cull_front), u32(pc.cull_back),
+                      u32(pc.front_face), u32(dc.enable_color_writes_on_depth_fail),
+                      u32(dc.disable_color_writes_on_depth_pass));
+        FrameCapture::Note(state_note);
     }
     scheduler.BeginRendering(state);
 
@@ -3455,40 +3551,13 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     if (ExecuteShaderHLE(cs, Regs(), cs_program, *this)) {
         return;
     }
-    // gow3 25 Nov 2026 (vk_volumetric_light.h): the key of a volumetric line sampler's inputs
-    // (the constant words it reads and the images it binds); a repeat in the same frame
-    // (paused game, photo mode: ~24 a frame) reuses its grid. 0: no key.
-    u64 vol_key = 0;
-    if (VolumetricLight::IsLineSampler(cs.pgm_hash) && !cs.buffers.empty() &&
-        !cs.buffers[0].IsSpecial()) {
-        const auto sharp = cs.buffers[0].GetSharp(cs);
-        const u64 bytes = std::min<u64>(sharp.GetSize(), 4096);
-        u64 key = 1469598103934665603ull ^ cs.pgm_hash;
-        const auto mix = [&key](u64 v) { key = (key ^ v) * 1099511628211ull; };
-        for (const auto& desc : cs.images) {
-            mix(desc.GetSharp(cs).Address());
-        }
-        if (bytes && sharp.base_address && IsMapped(sharp.base_address, bytes)) {
-            std::array<u32, 1024> words{};
-            memory->CopySparseMemory(sharp.base_address, reinterpret_cast<u8*>(words.data()),
-                                     bytes);
-            for (const auto& [begin, end] : VolumetricLight::ReadDwords(cs.pgm_hash)) {
-                for (u32 i = begin; i < end && i < bytes / 4; ++i) {
-                    mix(words[i]);
-                }
-            }
-            mix(bytes);
-            vol_key = key | 1; // never 0
-        }
-    }
     // gow3 31 Oct 2026 (GOW3_NO_MOTION_BLUR=1, The Last of Us): the two motion blur shaders run on
     // cleared velocity buffers (RG16F, camera dd3851a0, objects eeec117), so they blur nothing.
     // Skipping them instead left the final composite blending their last image forever.
-    static const bool no_motion_blur = [] {
-        const char* env = std::getenv("GOW3_NO_MOTION_BLUR");
-        return env && env[0] == '1';
-    }();
-    if (no_motion_blur && (cs.pgm_hash == 0xdd3851a0 || cs.pgm_hash == 0x0eeec117)) {
+    // 26 Nov 2026: live, from the settings' post_effects_off (bit 0; GOW3_NO_MOTION_BLUR sets it
+    // at start), so the launcher and the game's PC SETTINGS page switch it.
+    if ((cs.pgm_hash == 0xdd3851a0 || cs.pgm_hash == 0x0eeec117) &&
+        (Gow3Settings::Get().post_effects_off.load(std::memory_order_relaxed) & 1u)) {
         for (const auto& image_desc : cs.images) {
             if (image_desc.is_written) {
                 continue;
@@ -3554,7 +3623,12 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             runtime.FlushBarriers();
         }
     }
-    if (!BindResources(pipeline)) {
+    bool resources_bound;
+    {
+        PhaseTimer bind_timer{StageBPhases::DispatchBind};
+        resources_bound = BindResources(pipeline);
+    }
+    if (!resources_bound) {
         return;
     }
 
@@ -3622,86 +3696,10 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
     // lights' line samplers are followed by the camera-ray grid, written over their lines with
     // their layout, descriptors and push constants (still bound: the layout is the same).
     const int grid_variant = VolumetricLight::GridVariant(cs);
-    // GOW3_VOL_TRACE=1 (diagnostics): per grid pass, the time, the image it writes and hashes of
-    // the light's constant groups (camera 0-7, lines 24-27, the volume's box 104-127, the shadow
-    // cascades 128-287), 400 lines at most.
-    static const bool vol_trace = [] {
-        const char* env = std::getenv("GOW3_VOL_TRACE");
-        return env && env[0] == '1';
-    }();
-    if (vol_trace && grid_variant >= 0 && !cs.buffers.empty() && !cs.buffers[0].IsSpecial()) {
-        static std::atomic<int> lines{0};
-        static const auto t0 = std::chrono::steady_clock::now();
-        const auto sharp = cs.buffers[0].GetSharp(cs);
-        std::array<u32, 288> c{};
-        const u64 bytes = std::min<u64>(sharp.GetSize(), sizeof(c));
-        if (lines.fetch_add(1) < 400 && sharp.base_address && IsMapped(sharp.base_address, bytes)) {
-            memory->CopySparseMemory(sharp.base_address, reinterpret_cast<u8*>(c.data()), bytes);
-            const auto group = [&](size_t from, size_t to) {
-                u64 h = 1469598103934665603ull;
-                for (size_t i = from; i < to; ++i) {
-                    h = (h ^ c[i]) * 1099511628211ull;
-                }
-                return static_cast<unsigned>(h & 0xFFFFFF);
-            };
-            u64 atlas = 0;
-            std::string image_list;
-            for (const auto& image : cs.images) {
-                const u64 address = image.GetSharp(cs).Address();
-                image_list += fmt::format(" {:#x}", address);
-                if (image.is_written) {
-                    atlas = address;
-                }
-            }
-            const double ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - t0).count();
-            // The dwords that differ from this shader's previous dispatch (value now).
-            static std::unordered_map<u64, std::array<u32, 288>> previous;
-            std::string changed;
-            const auto prev = previous.find(cs.pgm_hash);
-            for (size_t i = 0; prev != previous.end() && i < bytes / 4 && changed.size() < 300; ++i) {
-                if (prev->second[i] != c[i]) {
-                    changed += fmt::format(" {}={:g}", i, std::bit_cast<float>(c[i]));
-                }
-            }
-            previous[cs.pgm_hash] = c;
-            std::printf("Volumetric trace %08llx t=%.1f image %#llx groups %u size %llu: camera "
-                        "%06x lines %06x box %06x cascades %06x; images%s; changed:%s\n",
-                        static_cast<unsigned long long>(cs.pgm_hash), ms,
-                        static_cast<unsigned long long>(atlas), cs_program.dim_y,
-                        static_cast<unsigned long long>(sharp.GetSize()), group(0, 8),
-                        group(24, 28), group(104, 128), group(128, 288), image_list.c_str(),
-                        changed.c_str());
-            std::fflush(stdout);
-        }
-    }
     const vk::Pipeline grid =
         grid_variant >= 0 ? VolumetricLight::GridPipeline(instance.GetDevice(),
                                                           pipeline->GetLayout(), grid_variant)
                           : vk::Pipeline{};
-    // The grid of a repeat in the same frame is copied from the first one's (the image the
-    // line sampler writes, 512x512, in the general layout as a storage image).
-    vk::Image atlas{};
-    VolumetricLight::GridCopy grid_copy{};
-    if (grid && vol_key) {
-        for (const auto& desc : cs.images) {
-            if (!desc.is_written) {
-                continue;
-            }
-            VideoCore::TextureCache::ImageDesc image_desc(desc.GetSharp(cs), desc);
-            auto& image = texture_cache.GetImage(texture_cache.FindImage(image_desc));
-            if (image.info.size.width == 512 && image.info.size.height == 512) {
-                atlas = image.GetImage();
-                grid_copy = VolumetricLight::GridCache(instance.GetDevice(),
-                                                       instance.GetAllocator(), vol_key,
-                                                       image.info.pixel_format);
-            }
-            break;
-        }
-        if (!atlas) {
-            grid_copy = {};
-        }
-    }
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
         if (full_barrier) {
             RecordFullBarrier(cmdbuf);
@@ -3711,52 +3709,16 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
         cmdbuf.dispatch(dim_x, dim_y, dim_z);
         if (grid) {
-            const auto barrier = [&](vk::PipelineStageFlags2 src, vk::AccessFlags2 src_access) {
-                const vk::MemoryBarrier2 memory_barrier{
-                    .srcStageMask = src,
-                    .srcAccessMask = src_access,
-                    .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-                    .dstAccessMask =
-                        vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
-                };
-                cmdbuf.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1,
-                                                           .pMemoryBarriers = &memory_barrier});
+            const vk::MemoryBarrier2 after_lines{
+                .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
             };
-            barrier(vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite);
-            const vk::ImageCopy whole{
-                .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
-                .extent = {512, 512, 1},
-            };
-            if (grid_copy.image && grid_copy.fresh) {
-                const vk::ImageMemoryBarrier2 to_general{
-                    .srcStageMask = vk::PipelineStageFlagBits2::eNone,
-                    .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
-                    .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
-                    .oldLayout = vk::ImageLayout::eUndefined,
-                    .newLayout = vk::ImageLayout::eGeneral,
-                    .image = grid_copy.image,
-                    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-                };
-                cmdbuf.pipelineBarrier2(vk::DependencyInfo{.imageMemoryBarrierCount = 1,
-                                                           .pImageMemoryBarriers = &to_general});
-            }
-            if (grid_copy.image && grid_copy.hit) {
-                cmdbuf.copyImage(grid_copy.image, vk::ImageLayout::eGeneral, atlas,
-                                 vk::ImageLayout::eGeneral, whole);
-                barrier(vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite);
-            } else {
-                cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, grid);
-                cmdbuf.dispatch(VolumetricLight::GridGroups, VolumetricLight::GridGroups, 1);
-                if (grid_copy.image) {
-                    barrier(vk::PipelineStageFlagBits2::eComputeShader,
-                            vk::AccessFlagBits2::eShaderWrite);
-                    cmdbuf.copyImage(atlas, vk::ImageLayout::eGeneral, grid_copy.image,
-                                     vk::ImageLayout::eGeneral, whole);
-                    barrier(vk::PipelineStageFlagBits2::eTransfer,
-                            vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eTransferRead);
-                }
-            }
+            cmdbuf.pipelineBarrier2(vk::DependencyInfo{.memoryBarrierCount = 1,
+                                                       .pMemoryBarriers = &after_lines});
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, grid);
+            cmdbuf.dispatch(VolumetricLight::GridGroups, VolumetricLight::GridGroups, 1);
         }
         if (full_barrier) {
             RecordFullBarrier(cmdbuf);
@@ -4198,6 +4160,7 @@ void Rasterizer::OcclusionQueryEvent(VAddr address, u32 pairs) {
     static std::atomic<u32> queries{0}, visible{0};
     static std::atomic<s64> last_report{0};
     ++queries;
+    Gow3Loading::NoteOcclusionQuery(); // a game frame: a loading screen draws none
     if (const s64 now = std::chrono::duration_cast<std::chrono::seconds>(
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count();
@@ -5133,7 +5096,10 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
                               stage->samplers.size());
             stage->PushUd(binding, push_data);
             const PreparedStage* prepared = FindPreparedStage(*stage);
-            BindBuffers(*stage, prepared, binding, push_data, set_write_index);
+            {
+                PhaseTimer buffer_timer{StageBPhases::BufferBind};
+                BindBuffers(*stage, prepared, binding, push_data, set_write_index);
+            }
             BindTextures(*stage, prepared, binding, set_write_index, needs_barrier);
             uses_dma |= stage->uses_dma;
             if (stage->uses_dma) {
@@ -5183,6 +5149,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         bind_helper.Fork(&RunTextureTask, this);
         for (u32 i = 0; i < task.count; ++i) {
             auto& stage = buffer_stages[i];
+            PhaseTimer buffer_timer{StageBPhases::BufferBind};
             BindBuffers(*stage.info, stage.prepared, stage.binding, push_data, stage.write_index);
         }
         if (draw_inputs.pending && !Gow3Toggle::Disabled(Gow3Toggle::EarlyDrawInputs)) {
@@ -5422,7 +5389,8 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                                               guest_buffers.size() * sizeof(AmdGpu::Buffer));
     }
     // Object motion research: vertex streams of G-buffer draws.
-    if (FrameCapture::Active() && gbuffer_draw) {
+    // gow3 28 Nov 2026: every draw's (the lights' indirect draws read GPU-written meshes).
+    if (FrameCapture::Active()) {
         for (const auto& vb : guest_buffers) {
             char note[128];
             std::snprintf(note, sizeof(note), "\n  gb vb at %#llx size %u stride %u",
@@ -5615,6 +5583,7 @@ void Rasterizer::ResetBindings(bool is_compute) {
         }
         bound_buffers.resize(out + 1);
     }
+    PhaseTimer track_timer{StageBPhases::BarrierTrack};
     for (const auto [buffer, offset, size, is_written] : bound_buffers) {
         const auto dst_stage = is_compute ? vk::PipelineStageFlagBits2::eComputeShader
                                           : vk::PipelineStageFlagBits2::eAllGraphics;
@@ -7005,8 +6974,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     for (u32 binding_index = 0; binding_index < image_bindings.size(); ++binding_index) {
         auto& [image_id, desc_ptr] = image_bindings[binding_index];
         auto* memo_entry = image_binding_entries[binding_index];
-        const auto& desc = *desc_ptr;
-        bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+        const bool is_storage = desc_ptr->type == VideoCore::TextureCache::BindingType::Storage;
         if (is_storage && image_id) {
             u64 lo, hi;
             if (Gow3WatchRange::Range(lo, hi)) {
@@ -7021,16 +6989,18 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             if (auto& old_image = texture_cache.GetImage(image_id);
                 old_image.binding.needs_rebind) {
                 old_image.binding = {};
-                auto& rebind_desc = image_desc_storage.emplace_back(desc);
+                auto& rebind_desc = image_desc_storage.emplace_back(*desc_ptr);
                 desc_ptr = &rebind_desc;
                 image_id = texture_cache.FindImage(rebind_desc);
                 memo_entry = nullptr;
                 set_ok = false;
             }
 
+            const auto& desc = *desc_ptr;
             bound_images.emplace_back(image_id);
 
             auto& image = texture_cache.GetImage(image_id);
+            Gow3Phase0::NoteRange(image.info.guest_address, image.info.guest_size, Gow3Phase0::Texture);
             auto& image_view = texture_cache.FindTexture(
                 image_id, desc, memo_entry ? &memo_entry->view_memo : nullptr, !on_helper);
             const auto binding = image.binding;
@@ -7087,7 +7057,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             image.usage.storage |= is_storage;
             image.usage.texture |= !is_storage;
             if (FrameCapture::Active()) {
-                FrameCapture::Sampled(image.info, is_storage);
+                FrameCapture::Sampled(image.info, is_storage, &image_view.info);
             }
 
             vk::ImageView view = *image_view.image_view;

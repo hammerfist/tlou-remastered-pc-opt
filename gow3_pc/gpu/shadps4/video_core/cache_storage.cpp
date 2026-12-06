@@ -21,7 +21,10 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <fstream>
 #include <queue>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -83,6 +86,56 @@ constexpr std::string GetBlobFileExtension(BlobType type) {
         UNREACHABLE();
     }
 }
+
+// gow3 5 Dec 2026 (GOW3_SEED_CACHE): the attached seed pack. Its index and the cache folder's
+// listing at attach time never change; `shadowed` holds the blobs the session saved or removed.
+// Layout (tools/make_seed_cache.py, little endian): "GOW3SEED", u32 version 1, u32 profile size,
+// the profile, u32 id size, the id, u32 count, then per file u16 name size, the name, u64 offset
+// (from the start of the file), u64 size; then the data.
+struct DataBase::Seed {
+    std::filesystem::path file;
+    std::unordered_map<std::string, std::pair<u64, u64>> entries; ///< file name -> offset, size
+    std::unordered_set<std::string> loose; ///< the cache folder's files at attach time
+    mutable std::mutex shadow_mutex;
+    std::unordered_set<std::string> shadowed;
+    std::mutex stream_mutex;
+    std::ifstream stream;
+    std::atomic<u64> reads{0};
+
+    /// The seed's copy of a cache blob is the one to read.
+    bool Serves(const std::string& file_name) const {
+        if (!entries.contains(file_name) || loose.contains(file_name)) {
+            return false;
+        }
+        std::scoped_lock lock{shadow_mutex};
+        return !shadowed.contains(file_name);
+    }
+    void Shadow(const std::string& file_name) {
+        if (entries.contains(file_name)) {
+            std::scoped_lock lock{shadow_mutex};
+            shadowed.insert(file_name);
+        }
+    }
+    template <typename T>
+    bool Read(const std::string& file_name, std::vector<T>& out) {
+        out.clear();
+        const auto it = entries.find(file_name);
+        if (it == entries.end() || it->second.second % sizeof(T) != 0) {
+            return false;
+        }
+        out.resize(it->second.second / sizeof(T));
+        std::scoped_lock lock{stream_mutex};
+        stream.clear();
+        stream.seekg(std::streamoff(it->second.first));
+        stream.read(reinterpret_cast<char*>(out.data()), std::streamsize(it->second.second));
+        if (!stream) {
+            out.clear();
+            return false;
+        }
+        ++reads;
+        return true;
+    }
+};
 
 void DataBase::Open() {
     if (opened) {
@@ -147,6 +200,7 @@ void DataBase::Close() {
     opened = false;
     shader_pack.reset();
     binary_pack.reset();
+    seed.reset();
     LOG_INFO(Render, "Cache dumped");
 }
 
@@ -256,6 +310,9 @@ bool DataBase::Save(BlobType type, const std::string& name, std::vector<u8>&& da
     if (shader_pack && type != BlobType::ShaderProfile) {
         shader_pack->Invalidate(name + "." + GetBlobFileExtension(type));
     }
+    if (seed) {
+        seed->Shadow(name + "." + GetBlobFileExtension(type));
+    }
 
     auto path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{name}
                                                            : cache_path / name;
@@ -268,6 +325,9 @@ bool DataBase::Save(BlobType type, const std::string& name, std::vector<u32>&& d
     }
     if (shader_pack && type != BlobType::ShaderProfile) {
         shader_pack->Invalidate(name + "." + GetBlobFileExtension(type));
+    }
+    if (seed) {
+        seed->Shadow(name + "." + GetBlobFileExtension(type));
     }
 
     auto path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{name}
@@ -283,6 +343,13 @@ void DataBase::Load(BlobType type, const std::string& name, std::vector<u8>& dat
     const auto file_name = packed ? name + "." + GetBlobFileExtension(type) : std::string{};
     if (packed && shader_pack->Read(file_name, data)) {
         return;
+    }
+    if (seed && type != BlobType::ShaderProfile) {
+        const auto seed_name = name + "." + GetBlobFileExtension(type);
+        if (seed->Serves(seed_name)) {
+            seed->Read(seed_name, data);
+            return;
+        }
     }
 
     auto path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{name}
@@ -302,6 +369,13 @@ void DataBase::Load(BlobType type, const std::string& name, std::vector<u32>& da
     const auto file_name = packed ? name + "." + GetBlobFileExtension(type) : std::string{};
     if (packed && shader_pack->Read(file_name, data)) {
         return;
+    }
+    if (seed && type != BlobType::ShaderProfile) {
+        const auto seed_name = name + "." + GetBlobFileExtension(type);
+        if (seed->Serves(seed_name)) {
+            seed->Read(seed_name, data);
+            return;
+        }
     }
 
     auto path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{name}
@@ -329,6 +403,11 @@ size_t DataBase::CountBlobs(BlobType type) {
     for (const auto& entry : std::filesystem::directory_iterator{cache_path, error}) {
         count += entry.path().extension().string().ends_with(ext);
     }
+    if (seed) {
+        for (const auto& [file_name, place] : seed->entries) {
+            count += file_name.ends_with("." + ext) && seed->Serves(file_name);
+        }
+    }
     return count;
 }
 
@@ -353,6 +432,13 @@ void DataBase::ForEachBlobName(BlobType type,
             func(entry.path().stem().string());
         }
     }
+    if (seed) {
+        for (const auto& [file_name, place] : seed->entries) {
+            if (file_name.ends_with(ext) && seed->Serves(file_name)) {
+                func(file_name.substr(0, file_name.size() - ext.size()));
+            }
+        }
+    }
 }
 
 bool DataBase::Exists(BlobType type, const std::string& name) const {
@@ -362,7 +448,18 @@ bool DataBase::Exists(BlobType type, const std::string& name) const {
     auto path = cache_path / name;
     path.replace_extension(GetBlobFileExtension(type));
     std::error_code error;
-    return std::filesystem::exists(path, error);
+    if (std::filesystem::exists(path, error)) {
+        return true;
+    }
+    return seed && type != BlobType::ShaderProfile &&
+           seed->Serves(name + "." + GetBlobFileExtension(type));
+}
+
+std::filesystem::path DataBase::LooseFolder() const {
+    if (!opened || EmulatorSettings.IsPipelineCacheArchived()) {
+        return {};
+    }
+    return cache_path;
 }
 
 bool DataBase::ConcurrentReads() const {
@@ -408,6 +505,18 @@ void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u
                     if (shader_pack && type != BlobType::ShaderProfile) {
                         shader_pack->Keep(file_name.path().filename().string(), data);
                     }
+                    func(std::move(data));
+                }
+            }
+        }
+        if (seed && type != BlobType::ShaderProfile) {
+            for (const auto& [file_name, place] : seed->entries) {
+                if (stop && stop()) {
+                    return;
+                }
+                std::vector<u8> data;
+                if (file_name.ends_with("." + ext) && seed->Serves(file_name) &&
+                    seed->Read(file_name, data)) {
                     func(std::move(data));
                 }
             }
@@ -535,6 +644,9 @@ void DataBase::Remove(BlobType type, const std::string& name) {
     if (shader_pack && type != BlobType::ShaderProfile) {
         shader_pack->Invalidate(name + "." + GetBlobFileExtension(type));
     }
+    if (seed) {
+        seed->Shadow(name + "." + GetBlobFileExtension(type));
+    }
     auto path = cache_path / (name + "." + GetBlobFileExtension(type));
     {
         std::scoped_lock lock{m_request};
@@ -551,6 +663,14 @@ bool DataBase::WrittenTogether(BlobType type_a, const std::string& name_a, BlobT
                                const std::string& name_b) const {
     if (!opened || EmulatorSettings.IsPipelineCacheArchived()) {
         return true;
+    }
+    if (seed) {
+        // A seed's pair was made together; a pair of a seed blob and a cache blob was not.
+        const bool seed_a = seed->Serves(name_a + "." + GetBlobFileExtension(type_a));
+        const bool seed_b = seed->Serves(name_b + "." + GetBlobFileExtension(type_b));
+        if (seed_a || seed_b) {
+            return seed_a && seed_b;
+        }
     }
     namespace fs = std::filesystem;
     const auto path_a = cache_path / (name_a + "." + GetBlobFileExtension(type_a));
@@ -571,6 +691,80 @@ bool DataBase::WrittenTogether(BlobType type_a, const std::string& name_a, BlobT
     // IO thread is busy). One rewritten by a later session is minutes or days apart.
     const auto apart = time_a > time_b ? time_a - time_b : time_b - time_a;
     return apart <= std::chrono::seconds(30);
+}
+
+bool DataBase::AttachSeed(const std::filesystem::path& file,
+                          const std::function<bool(std::span<const u8> profile)>& matches,
+                          std::string& id) {
+    if (!opened || EmulatorSettings.IsPipelineCacheArchived()) {
+        return false;
+    }
+    auto attached = std::make_shared<Seed>();
+    attached->file = file;
+    auto& in = attached->stream;
+    in.open(file, std::ios::binary | std::ios::ate);
+    if (!in) {
+        return false;
+    }
+    const u64 file_size = u64(in.tellg());
+    in.seekg(0);
+    const auto read_u = [&](auto& value) {
+        in.read(reinterpret_cast<char*>(&value), sizeof(value));
+        return bool(in);
+    };
+    const auto read_bytes = [&](u32 size, auto& out) {
+        if (size > (64u << 20)) {
+            return false;
+        }
+        out.resize(size);
+        in.read(reinterpret_cast<char*>(out.data()), size);
+        return bool(in);
+    };
+    char magic[8]{};
+    in.read(magic, sizeof(magic));
+    u32 version{}, profile_size{}, id_size{}, count{};
+    std::vector<u8> profile;
+    if (!in || std::string_view{magic, 8} != "GOW3SEED" || !read_u(version) || version != 1 ||
+        !read_u(profile_size) || !read_bytes(profile_size, profile) || !matches(profile) ||
+        !read_u(id_size) || !read_bytes(id_size, id) || !read_u(count) || count > (1u << 22)) {
+        return false;
+    }
+    attached->entries.reserve(count);
+    for (u32 i = 0; i < count; ++i) {
+        u16 name_size{};
+        std::string name;
+        u64 offset{}, size{};
+        if (!read_u(name_size) || !read_bytes(name_size, name) || !read_u(offset) ||
+            !read_u(size) || offset > file_size || size > file_size - offset) {
+            return false;
+        }
+        attached->entries.emplace(std::move(name), std::pair{offset, size});
+    }
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(cache_path, error), end; !error && it != end;
+         it.increment(error)) {
+        attached->loose.insert(it->path().filename().string());
+    }
+    seed = std::move(attached);
+    return true;
+}
+
+bool DataBase::ReadSeedFile(const std::string& file_name, std::vector<u8>& data) {
+    return seed && seed->Read(file_name, data);
+}
+
+void DataBase::ReportSeed() const {
+    if (!seed) {
+        return;
+    }
+    size_t served = 0;
+    for (const auto& [file_name, place] : seed->entries) {
+        served += seed->Serves(file_name);
+    }
+    std::printf("Seed cache: %llu reads from %s (%zu of its %zu files still served from it)\n",
+                static_cast<unsigned long long>(seed->reads.load()), seed->file.string().c_str(),
+                served, seed->entries.size());
+    std::fflush(stdout);
 }
 
 BlobPack* DataBase::PackFor(const std::filesystem::path& directory) const {

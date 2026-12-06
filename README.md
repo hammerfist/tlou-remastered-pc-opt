@@ -12,6 +12,8 @@
 ![Vulkan](https://img.shields.io/badge/Vulkan-1.3-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)
 [![License](https://img.shields.io/badge/license-GPL--2.0--or--later-555?style=for-the-badge)](LICENSE)
 
+<a href="https://recomplauncher.com/game/tlou-remastered-pc"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 [**⬇️ Download**](https://github.com/ravencaio/tlou-remastered-pc/releases/latest) ·
 [**🎮 Playing**](#-playing) ·
 [**⚠️ Known issues**](#%EF%B8%8F-known-issues) ·
@@ -231,7 +233,7 @@ Needs Python 3.10 or newer.
 
 1. Put the game folder `CUSA00552` next to this repository's folder, and the update next to it as
    `CUSA00552-patch` (or choose another update folder in the launcher's Folders window, or with
-   `TLOU_UPDATE=<folder>`; PLAY warns when the game has no update 1.11). An update you
+   `TLOU_UPDATE=<folder>`; that folder is optional when the update is merged into the game folder). An update you
    only have as a PKG unpacks there with `python tools/install_update.py <update.pkg> <game folder>`.
 2. Build the runtime (below), then start the game with `launcher/TLOU Launcher.exe`,
    `Start-TLOU.cmd`, or `python tools/probe_tlou.py --boot --seconds 0 [--game <game folder>]`.
@@ -268,7 +270,9 @@ dimming, the fades and the rifle scope's black frame, reach the screen's edges),
 cutscene movies between black bars instead of stretching them. These patches follow SanyaGames227's
 [tlou_r_shadps4_ultrawide](https://github.com/SanyaGames227/tlou_r_shadps4_ultrawide) for
 shadPS4. The width must be a multiple of 16 (the game asserts it; other widths are rounded down).
-`TLOU_ASPECT=0` leaves the image stretched.
+Narrower screens (16:10, 4:3, 5:4: 1920x1200, 1440x1080) get the camera alone (the same vertical
+view, less at the sides) and the interface keeps the whole screen. `TLOU_ASPECT=0` leaves the image
+stretched (the aim reticle stays in the middle).
 
 The launcher sets the display, frame limit and folders, in nine languages; its Debug menu switches
 each optimization off, some of them while the game runs. The in-game menu (Insert; a controller shortcut
@@ -317,6 +321,12 @@ when it swings back and forth fast. A gamepad with a working accelerometer (Dual
 DualSense, Switch Pro) also shakes it when shaken for real (`GOW3_SENSOR_SHAKE=0` turns that off). The launcher's Controls window (Controller tab,
 DirectInput controller) chooses the mode and remaps the buttons, sticks and triggers by pressing
 them (`dinput`, `dinput_buttons`, `dinput_axes` in tlou.ini).
+
+Controllers are opened, closed and rumbled on a thread of their own, so a slow device (a
+DualShock 4 over Bluetooth, a controller going away) or one that cannot be opened does not hold
+the game; `GOW3_PAD_CONNECT_THREAD=0` does that on the game's thread again. The button icons for a
+newly connected controller are also drawn off the game's thread. A pad call that holds the game 5 ms or more is logged as
+`slow pad call`.
 
 </details>
 

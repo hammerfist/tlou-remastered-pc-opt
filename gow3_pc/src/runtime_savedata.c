@@ -129,6 +129,40 @@ int runtime_savedata_icon(int32_t user, const char *dir, char *out, size_t size)
     snprintf(out,size,"%s/%s.sce_sys/icon0.png",base,dir);
     return 0;
 }
+/* gow3 28 Nov 2026 (after the Uncharted port's 3f1905f): deleting a save from the save lists
+ * (Triangle / Y, Delete): its folders move to savedata-deleted/<user>/<title>/<dir>-<time> beside
+ * savedata, so a mistake can be undone by moving them back. The game searches its saves again each
+ * time it opens a save dialog, so the save leaves its lists. 0 when moved; a mounted save is
+ * refused. */
+int runtime_savedata_trash(int32_t user, const char *dir) {
+    if (!valid_name(dir,32)) return -1;
+    char base[600], host[640], meta[680], trash[700], to[760];
+    root(user,NULL,base,sizeof(base));
+    snprintf(host,sizeof(host),"%s/%s",base,dir);
+    snprintf(meta,sizeof(meta),"%s/%s.sce_sys",base,dir);
+    pthread_mutex_lock(&lock);
+    for (int i=0;i<SLOTS;++i)
+        if (slots[i].used && !strcmp(slots[i].host,host)) {
+            pthread_mutex_unlock(&lock);
+            printf("Runtime: save data '%s' is mounted, not deleted\n",dir);
+            return -1;
+        }
+    char stamp[32]; time_t now=time(NULL); struct tm tm;
+#ifdef _WIN32
+    localtime_s(&tm,&now);
+#else
+    localtime_r(&now,&tm);
+#endif
+    strftime(stamp,sizeof(stamp),"%Y%m%d-%H%M%S",&tm);
+    snprintf(trash,sizeof(trash),"%s/savedata-deleted/%d/%s/%s-%s",runtime_file_user_dir(),user,title_id,dir,stamp);
+    struct stat st;
+    int r=stat(host,&st) || make_dirs(trash) ? -1 : 0;
+    if (!r) { snprintf(to,sizeof(to),"%s/%s",trash,dir); r=rename(host,to) ? -1 : 0; }
+    if (!r && !stat(meta,&st)) { snprintf(to,sizeof(to),"%s/%s.sce_sys",trash,dir); rename(meta,to); }
+    pthread_mutex_unlock(&lock);
+    printf("Runtime: save data '%s' %s %s\n",dir,r ? "could not be moved to" : "moved to",trash);
+    return r;
+}
 static ABI int32_t save_initialize(const void *param) { (void)param; initialized=1; return 0; }
 static ABI int32_t save_terminate(void) {
     if (!initialized) return ERR_NOT_INITIALIZED;

@@ -302,12 +302,14 @@ inline u32& WorkgroupSplitHostSize() {
     static u32 size = 64;
     return size;
 }
-/// gow3 23 Nov 2026 (GOW3_FLATBUF_UBO=1, particles and water in The Last of Us): the shader's
+/// gow3 23 Nov 2026 (default since 5 Dec 2026, GOW3_FLATBUF_UBO=0 off; particles, water and the
+/// main menu in The Last of Us): the shader's
 /// flattened user data (srt_flatbuf, the PS4's scalar constant reads) as a uniform buffer rather
 /// than a storage buffer. A particle pixel shader reads it ~64 times a pixel at constant offsets;
 /// the PS4 reads them once a wave into scalar registers, a storage buffer once a pixel through
 /// the L1 cache, a uniform buffer through the constant cache. Set by the pipeline cache (needs
-/// uniformBufferStandardLayout for the 4-byte array stride); binaries get their own cache name.
+/// uniformBufferStandardLayout for the 4-byte array stride and a uniform range of at least
+/// FlatbufUniformBytes); binaries get their own cache name.
 inline bool& FlatbufUniform() {
     static bool on = false;
     return on;

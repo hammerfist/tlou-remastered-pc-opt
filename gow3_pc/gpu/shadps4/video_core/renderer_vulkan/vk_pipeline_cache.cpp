@@ -519,12 +519,21 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                 Shader::WorkgroupSplitHostSize() = size;
             }
         }
-        // gow3 23 Nov 2026 (FlatbufUniform, runtime_info.h): opt-in while it is measured.
+        // gow3 23 Nov 2026 (FlatbufUniform, runtime_info.h). On by default since 5 Dec 2026:
+        // The Last of Us' main menu 48.5-49.9 -> 56.3-57.4 FPS on a GTX 1050 Ti (GPU 20.4 ->
+        // 17.7 ms a frame), same image. Needs the declared block to fit the device's range.
+        // Off by default on AMD since 5 Dec 2026: on an RX 9070 XT (Windows driver) the main
+        // menu's dust particles came out as blue, purple and red squares, and
+        // GOW3_FLATBUF_UBO=0 fixed them. The cause is not known; =1 still forces it on there.
         const char* ubo_env = std::getenv("GOW3_FLATBUF_UBO");
-        Shader::FlatbufUniform() = ubo_env && ubo_env[0] == '1' &&
-                                   instance.IsUniformBufferStandardLayoutSupported();
-        std::printf("GPU: shader constants (flat user data) in %s buffers (GOW3_FLATBUF_UBO=%s)\n",
+        const bool ubo_amd = instance.GetVendorID() == 0x1002;
+        const bool ubo_wanted = ubo_env ? ubo_env[0] != '0' : !ubo_amd;
+        Shader::FlatbufUniform() = ubo_wanted &&
+                                   instance.IsUniformBufferStandardLayoutSupported() &&
+                                   instance.MaxUniformBufferRange() >= Shader::FlatbufUniformBytes;
+        std::printf("GPU: shader constants (flat user data) in %s buffers%s (GOW3_FLATBUF_UBO=%s)\n",
                     Shader::FlatbufUniform() ? "uniform" : "storage",
+                    !ubo_env && ubo_amd ? ", AMD default" : "",
                     Shader::FlatbufUniform() ? "0: storage" : "1: uniform");
         if (Shader::WorkgroupSplitOn()) {
             std::printf("GPU: compute workgroups above 256 threads run as workgroups of %u where "

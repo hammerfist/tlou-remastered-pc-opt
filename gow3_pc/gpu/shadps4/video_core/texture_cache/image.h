@@ -186,6 +186,8 @@ public:
     /// gow3: the host image's array layers; more than the guest's while spare ones are left.
     /// Layout tracking covers all of them, so a layer grown into is in the tracked state.
     u32 vk_layers = 1;
+    /// gow3: created with VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT (cube views allowed).
+    bool cube_compatible = false;
     BackingImage* backing{};
     /// gow3: gc tick of the last LRU touch; skips the LRU list (a cache miss) when current.
     mutable u64 lru_touched_tick = ~0ULL;

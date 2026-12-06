@@ -587,6 +587,39 @@ static void save_chapter(char *out, size_t size, const char *dir) {
     size_t n=0; while (n<size-1 && n<1024 && detail[n]) ++n;
     memcpy(out,detail,n); out[n]=0;
 }
+/* The overlay list (New save first when offered, then the saves); the saves can be deleted from it
+ * (Triangle / Y or Delete, twice: 28 Nov 2026, after the Uncharted port's 3f1905f). Nothing to show
+ * or no window: the dialog ends cancelled. */
+static void save_list_show(int focus) {
+    const char *labels[33], *icons[33]; int n=0;
+    if (save_dialog.has_new) { snprintf(save_labels[n],sizeof(save_labels[n]),"New save"); labels[n]=save_labels[n]; icons[n]=NULL; ++n; }
+    for (int i=0;i<save_dialog.dir_count;++i) {
+        save_label(save_labels[n],sizeof(save_labels[n]),save_dialog.dirs[i]); labels[n]=save_labels[n];
+        icons[n]=runtime_savedata_icon(USER_ID,save_dialog.dirs[i],save_icons[n],sizeof(save_icons[n])) ? NULL : save_icons[n];
+        ++n;
+    }
+    if (focus>=n) focus=n-1;
+    if (focus<0) focus=0;
+    const char *title=save_dialog.title;
+    const int deletable=save_dialog.dir_count ? save_dialog.has_new : -1;
+    if (!n || !gow3gpu_choice_begin(title,labels,icons,n,focus,deletable)) {
+        printf("Runtime: SaveDataDialog list (%s): %s\n",title,n ? "no window, cancelled" : "no saves, cancelled");
+        save_dialog.choosing=0;
+        save_dialog.result=SAVE_RESULT_CANCELED;
+        save_dialog.dir_count=0;
+        dialogs[2].status=DIALOG_FINISHED; dialogs[2].button=0;
+        return;
+    }
+    printf("Runtime: SaveDataDialog list (%s): %d entries shown\n",title,n);
+    save_dialog.choosing=1;
+    dialogs[2].status=DIALOG_RUNNING;
+}
+/* The game's save list page (runtime_menu_saves.c): the save of its row `row` is deleted. */
+int runtime_save_page_delete(int row) {
+    const int at=row-save_page.has_new;
+    if (at<0 || at>=32 || !save_page.dirs[at][0]) return -1;
+    return runtime_savedata_trash(USER_ID,save_page.dirs[at]);
+}
 static ABI int32_t save_init(void) { return dialog_init(2); }
 static ABI int32_t save_open(const unsigned char *p) {
     if (!p) return DIALOG_ARG_NULL;
@@ -662,20 +695,23 @@ static ABI int32_t save_open(const unsigned char *p) {
         dialogs[2].status=DIALOG_FINISHED; dialogs[2].button=0;
         return 0;
     }
-    if (!n || !gow3gpu_choice_begin(title,labels,icons,n,0)) {
-        printf("Runtime: SaveDataDialog list (%s): %s\n",title,n ? "no window, cancelled" : "no saves, cancelled");
-        save_dialog.result=SAVE_RESULT_CANCELED;
-        dialogs[2].status=DIALOG_FINISHED; dialogs[2].button=0;
-        return 0;
-    }
-    printf("Runtime: SaveDataDialog list (%s): %d entries shown\n",title,n);
-    save_dialog.choosing=1;
-    dialogs[2].status=DIALOG_RUNNING;
+    (void)labels; (void)icons;
+    save_list_show(0);
     return 0;
 }
 static ABI int32_t save_status(void) {
     if (save_dialog.choosing) {
         int choice=gow3gpu_choice_poll();
+        if (choice<=-3) {
+            /* The player deleted a save from the list: it leaves the list, which shows again. */
+            const int entry=-3-choice, dir=entry-save_dialog.has_new;
+            if (dir>=0 && dir<save_dialog.dir_count && !runtime_savedata_trash(USER_ID,save_dialog.dirs[dir])) {
+                for (int i=dir;i+1<save_dialog.dir_count;++i) memcpy(save_dialog.dirs[i],save_dialog.dirs[i+1],32);
+                --save_dialog.dir_count;
+            }
+            save_list_show(entry);
+            return dialog_status(2);
+        }
         if (choice!=-1) {
             save_dialog.choosing=0;
             dialogs[2].status=DIALOG_FINISHED;

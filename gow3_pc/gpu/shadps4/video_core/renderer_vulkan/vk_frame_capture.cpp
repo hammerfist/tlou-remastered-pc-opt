@@ -9,10 +9,12 @@
 #include <filesystem>
 #include <format>
 #include <mutex>
+#include <string_view>
 
 #include "core/memory.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 #include "video_core/texture_cache/image_info.h"
+#include "video_core/texture_cache/image_view.h"
 
 namespace Vulkan {
 
@@ -22,6 +24,11 @@ struct Target {
     VAddr address{};
     vk::Format format{};
     u32 width{}, height{};
+    // gow3 28 Nov 2026 (a puddle's cube map): layers and mip levels of the image, and for sampled
+    // images the view the shader reads (type, first level and level count, first layer and
+    // layer count); 0 view_levels = not known (targets).
+    u32 layers{1}, levels{1};
+    u32 view_type{}, view_level{}, view_levels{}, view_layer{}, view_layers{};
     bool operator==(const Target&) const = default;
 };
 
@@ -72,14 +79,75 @@ std::array<std::atomic<VAddr>, 16> display_list{};
 std::atomic<u32> display_count{0};
 
 Target ToTarget(const VideoCore::ImageInfo& info) {
-    return {info.guest_address, info.pixel_format, info.size.width, info.size.height};
+    return {.address = info.guest_address,
+            .format = info.pixel_format,
+            .width = info.size.width,
+            .height = info.size.height,
+            .layers = info.resources.layers,
+            .levels = info.resources.levels};
 }
 
 std::string Describe(const Target& t) {
     if (!t.address) {
         return "-";
     }
-    return std::format("{:#x} {} {}x{}", t.address, vk::to_string(t.format), t.width, t.height);
+    std::string out =
+        std::format("{:#x} {} {}x{}", t.address, vk::to_string(t.format), t.width, t.height);
+    if (t.layers != 1 || t.levels != 1) {
+        out += std::format(" layers {} mips {}", t.layers, t.levels);
+    }
+    if (t.view_levels) {
+        out += std::format(" (view {} mips {}+{} layers {}+{})",
+                           AmdGpu::NameOf(static_cast<AmdGpu::ImageType>(t.view_type)),
+                           t.view_level, t.view_levels, t.view_layer, t.view_layers);
+    }
+    return out;
+}
+
+// GOW3_CAPTURE_DRAW_PS=<hex>,... or the file GOW3_CAPTURE_DRAW_PS_FILE (read when a capture
+// is armed, so it can change while the game runs): each draw of these pixel shaders gets its
+// textures listed in order of binding in the pass note ("all" for every draw).
+std::vector<u64> draw_ps; // GPU thread while recording; set when armed (flip thread, idle)
+
+void ParseDrawPs(std::string_view text) {
+    draw_ps.clear();
+    if (text.find("all") != std::string_view::npos) {
+        draw_ps.push_back(~u64{0});
+        return;
+    }
+    const std::string copy{text};
+    for (const char* p = copy.c_str(); *p;) {
+        char* end = nullptr;
+        const u64 value = std::strtoull(p, &end, 16);
+        if (end == p) {
+            ++p;
+            continue;
+        }
+        draw_ps.push_back(value);
+        p = end;
+    }
+}
+
+void LoadDrawPs() {
+    if (const char* env = std::getenv("GOW3_CAPTURE_DRAW_PS"); env && env[0]) {
+        ParseDrawPs(env);
+        return;
+    }
+    draw_ps.clear();
+    const char* path = std::getenv("GOW3_CAPTURE_DRAW_PS_FILE");
+    if (!path || !path[0]) {
+        return;
+    }
+    if (FILE* f = std::fopen(path, "r")) {
+        char buffer[1024]{};
+        const size_t n = std::fread(buffer, 1, sizeof(buffer) - 1, f);
+        std::fclose(f);
+        ParseDrawPs(std::string_view{buffer, n});
+    }
+}
+
+bool ListDrawTextures(u64 ps_hash) {
+    return std::ranges::any_of(draw_ps, [&](u64 h) { return h == ps_hash || h == ~u64{0}; });
 }
 
 void AddSampled(Entry& entry) {
@@ -199,6 +267,7 @@ void FrameCapture::OnFlip(VAddr presented_address) {
         arm = true;
     }
     if (arm) {
+        LoadDrawPs();
         state.store(Armed, std::memory_order_release);
         std::printf("Frame capture: armed\n");
     }
@@ -323,6 +392,13 @@ void FrameCapture::Draw(u64 vs_hash, u64 ps_hash, u32 num_indices, u32 num_insta
     auto& e = entries.back();
     ++e.draws;
     e.indices += u64(num_indices) * std::max(num_instances, 1u);
+    if (ListDrawTextures(ps_hash)) {
+        e.note += std::format("\n  draw {} ps {:08x} textures:", e.draws, ps_hash);
+        for (size_t i = 0; i < pending_sampled.size(); ++i) {
+            e.note += std::format("\n    [{}] {}{}", i, pending_sampled[i].second ? "writes " : "",
+                                  Describe(pending_sampled[i].first));
+        }
+    }
     AddShader(e, vs_hash);
     AddShader(e, ps_hash);
     AddSampled(e);
@@ -381,9 +457,18 @@ void FrameCapture::Buffer(u64 stage_hash, u32 slot, VAddr address, const void* d
     pending_buffers.push_back(std::move(out));
 }
 
-void FrameCapture::Sampled(const VideoCore::ImageInfo& info, bool storage) {
+void FrameCapture::Sampled(const VideoCore::ImageInfo& info, bool storage,
+                           const VideoCore::ImageViewInfo* view) {
     if (pending_sampled.size() < 64) {
-        pending_sampled.emplace_back(ToTarget(info), storage);
+        Target t = ToTarget(info);
+        if (view) {
+            t.view_type = static_cast<u32>(view->type);
+            t.view_level = view->range.base.level;
+            t.view_levels = view->range.extent.levels;
+            t.view_layer = view->range.base.layer;
+            t.view_layers = view->range.extent.layers;
+        }
+        pending_sampled.emplace_back(t, storage);
     }
 }
 

@@ -12,6 +12,8 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -70,6 +72,22 @@ public:
     /// gow3: whether a blob is stored (Load of a missing one logs an error). Plain files only:
     /// false for the zip archive.
     [[nodiscard]] bool Exists(BlobType type, const std::string& name) const;
+    /// gow3 5 Dec 2026: the folder of the loose blobs (empty for the zip archive or before Open).
+    [[nodiscard]] std::filesystem::path LooseFolder() const;
+
+    /// gow3 5 Dec 2026 (GOW3_SEED_CACHE): a read-only seed pack (tools/make_seed_cache.py) whose
+    /// blobs are served where the cache folder has none: Load, Exists and the walks see them as
+    /// cache blobs, and a blob the session saves or removes is the cache's from then on. Call
+    /// after the cache folder is settled (Clear/SwapCache). False when `file` is not a seed pack
+    /// or `matches` refuses its stored profile; `id` gets the seed's identity.
+    bool AttachSeed(const std::filesystem::path& file,
+                    const std::function<bool(std::span<const u8> profile)>& matches,
+                    std::string& id);
+    /// A file of the attached seed pack by its file name (warmup-order.bin), whether or not the
+    /// cache has one.
+    bool ReadSeedFile(const std::string& file_name, std::vector<u8>& data);
+    /// "Seed cache: ..." with the reads the seed served.
+    void ReportSeed() const;
 
     /// gow3 13 Nov 2026 (blob_pack.h): the pack of `directory`'s files when it is the pipeline
     /// binary store of this cache, else null.
@@ -84,6 +102,8 @@ private:
     std::jthread io_worker{};
     std::unique_ptr<BlobPack> shader_pack;
     std::unique_ptr<BlobPack> binary_pack;
+    struct Seed;
+    std::shared_ptr<Seed> seed;
     std::atomic<bool> packs_finished{};
     std::filesystem::path cache_path{};
     std::atomic<bool> opened{}; ///< gow3: read by the window thread's exit flush

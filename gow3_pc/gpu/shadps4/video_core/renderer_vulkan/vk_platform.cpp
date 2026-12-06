@@ -299,7 +299,14 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
     setenv("VK_DRIVER_FILES", icd_path.c_str(), true);
 #endif
 
+#if defined(__linux__)
+    // The loader the program links (libvulkan.so.1), not vulkan.hpp's first choice
+    // "libvulkan.so": where both exist as different files (a Steam Deck with the Linux
+    // package), two loaders in one process crashed in vkGetInstanceProcAddr.
+    static vk::detail::DynamicLoader dl{"libvulkan.so.1"};
+#else
     static vk::detail::DynamicLoader dl;
+#endif
     VULKAN_HPP_DEFAULT_DISPATCHER.init(
         dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));
 

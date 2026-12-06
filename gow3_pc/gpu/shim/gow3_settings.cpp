@@ -104,6 +104,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.vibration = i != 0;
         return;
     }
+    if (key == "post_effects_off") {
+        v.post_effects_off = ParsePostEffects(value);
+        return;
+    }
     if (key == "walk_speed") {
         v.walk_speed = f > 0.0f ? Clamp(f, 0.1f, 1.0f) : 0.75f;
         return;
@@ -118,6 +122,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
     }
     if (key == "fade_distance") {
         v.fade_distance = std::clamp(i, 100, 400);
+        return;
+    }
+    if (key == "texture_quality") {
+        v.texture_quality = value == "low" || value == "1" ? 1 : 0;
         return;
     }
     if (key == "sun_shadow_distance" || key == "light_shadow_distance") {
@@ -164,12 +172,23 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.reactive_max = Clamp(f, 0.0f, 1.0f);
     } else if (key == "debug_view") {
         v.debug_view = std::clamp(i, 0, DebugViewCount - 1);
+    } else if (key == "fire_shadows") {
+        v.fire_shadows = i == 1;
+    } else if (key == "volumetric_flashlight_level") {
+        v.volumetric_flashlight_level = std::clamp(i, 0, 3);
+    } else if (key == "volumetric_flashlight") {
+        int unset = -1;
+        v.volumetric_flashlight_level.compare_exchange_strong(unset, i == 1 ? 3 : 0);
     } else if (key == "show_fps") {
         v.show_fps = i != 0;
     } else if (key == "display_mode") {
         v.display_mode = Gow3Graphics::ParseDisplayMode(value);
     } else if (key == "vsync") {
         v.vsync = i != 0;
+    } else if (key == "vsync_on_mode") {
+        v.vsync_on_mode = Gow3Graphics::ParseVsyncOnMode(value);
+    } else if (key == "vsync_off_mode") {
+        v.vsync_off_mode = Gow3Graphics::ParseVsyncOffMode(value);
     } else if (key == "fps_limit") {
         v.fps_limit = Gow3Graphics::ParseFpsLimit(i);
     } else if (key == "async_shaders") {
@@ -304,7 +323,8 @@ void Load() {
         {"GOW3_ASYNC_SHADERS", "async_shaders"},      {"GOW3_DEFERRED_READBACK", "deferred_readback"},
         {"GOW3_STALE_READBACK", "stale_readback"},     {"GOW3_FSR1", "fsr1"},
         {"GOW3_RCAS", "rcas"},                        {"GOW3_FRAMES_AHEAD", "frames_queued"},
-        {"GOW3_ANISOTROPIC_FILTER", "anisotropic_filter"},
+        {"GOW3_ANISOTROPIC_FILTER", "anisotropic_filter"}, {"GOW3_TEXTURE_QUALITY", "texture_quality"},
+        {"GOW3_DETAIL_DISTANCE", "fade_distance"},
         {"GOW3_PAD_MAP", "pad_map"},                  {"GOW3_KEY_MAP", "key_map"},
         {"GOW3_MOUSE_MAP", "mouse_map"},              {"GOW3_MOUSE", "mouse"},
         {"GOW3_MOUSE_SENS", "mouse_sens"},            {"GOW3_MOUSE_INVERT", "mouse_invert"},
@@ -314,12 +334,16 @@ void Load() {
         {"GOW3_PUSH_STEER_CLASSIC", "push_steer_classic"},
         {"GOW3_PROMPTS", "prompts"},                  {"GOW3_STICK_SPEED", "stick_speed"},
         {"GOW3_WALK_TOGGLE", "walk_toggle"},          {"GOW3_WALK_SPEED", "walk_speed"},
-        {"GOW3_VIBRATION", "vibration"},
+        {"GOW3_VIBRATION", "vibration"},              {"GOW3_POST_EFFECTS_OFF", "post_effects_off"},
     };
     for (const auto& [env, key] : env_keys) {
         if (const char* value = std::getenv(env); value && value[0]) {
             Set(v, key, value);
         }
+    }
+    // The older motion blur switch (scripts, tools/tlou_replay.py): 1 off, 0 on.
+    if (const char* env = std::getenv("GOW3_NO_MOTION_BLUR"); env && (env[0] == '0' || env[0] == '1')) {
+        v.post_effects_off = env[0] == '1' ? v.post_effects_off | 1u : v.post_effects_off & ~1u;
     }
     v.startup_preset = v.preset;
     v.startup_upscaler = v.upscaler;
@@ -443,6 +467,34 @@ KeyValues ReadFile() {
 
 } // namespace
 
+unsigned ParsePostEffects(const std::string& value) {
+    unsigned mask = 0;
+    size_t start = 0;
+    while (start <= value.size()) {
+        size_t end = value.find(',', start);
+        if (end == std::string::npos) end = value.size();
+        std::string name = value.substr(start, end - start);
+        name.erase(0, name.find_first_not_of(" \t"));
+        name.erase(name.find_last_not_of(" \t\r") + 1);
+        for (int i = 0; i < PostEffectCount; ++i) {
+            if (name == PostEffectNames[i]) mask |= 1u << i;
+        }
+        start = end + 1;
+    }
+    return mask;
+}
+
+std::string PostEffectsText(unsigned mask) {
+    std::string text;
+    for (int i = 0; i < PostEffectCount; ++i) {
+        if (mask >> i & 1) {
+            if (!text.empty()) text += ',';
+            text += PostEffectNames[i];
+        }
+    }
+    return text.empty() ? "none" : text;
+}
+
 KeyValues Current() {
     const auto& v = Get();
     std::string text;
@@ -456,6 +508,7 @@ KeyValues Current() {
                  v.reactive_scale.load(), v.reactive_threshold.load(), v.reactive_max.load(),
                  v.debug_view.load(), int(v.show_fps.load()),
                  int(v.fsr4_auto_exposure.load()), int(v.fsr4_invert_jitter.load()));
+    Append(text, "fire_shadows=%d\n", v.fire_shadows.load());
     if (!v.output_res_text.empty() && std::getenv("GOW3_GAME_RESOLUTION")) {
         Append(text, "output_res=%s\n", v.output_res_text.c_str());
     } else {
@@ -480,6 +533,9 @@ KeyValues Current() {
                  v.anisotropic_filter.load(),
                  int(v.deferred_readback.load()), int(v.stale_readback.load()),
                  int(v.restart_unconfirmed.load()));
+    Append(text, "vsync_on_mode=%s\nvsync_off_mode=%s\n",
+           Gow3Graphics::VsyncOnModeKeys[std::clamp(v.vsync_on_mode.load(), 0, 2)].data(),
+           Gow3Graphics::VsyncOffModeKeys[std::clamp(v.vsync_off_mode.load(), 0, 1)].data());
     // Read by run.sh at start.
     Append(text, "live_resolution=%s\n", v.live_resolution < 0 ? "auto"
                                                   : v.live_resolution ? "1" : "0");
@@ -487,6 +543,7 @@ KeyValues Current() {
     Append(text, "menu_shortcut=%s\n", shortcuts[std::clamp(v.menu_shortcut.load(), 0, 3)]);
     Append(text, "fade_distance=%d\nsun_shadow_distance=%d\nlight_shadow_distance=%d\n", v.fade_distance.load(),
            v.sun_shadow_distance.load(), v.light_shadow_distance.load());
+    Append(text, "texture_quality=%s\n", v.texture_quality == 1 ? "low" : "high");
     Append(text, "mouse=%d\nmouse_sens=%.2f\nmouse_invert=%d\nprompts=%s\nstick_speed=%.2f\n",
            int(v.mouse.load()), v.mouse_sens.load(), int(v.mouse_invert.load()), PromptsName(v.prompts),
            v.stick_speed.load());
@@ -494,6 +551,7 @@ KeyValues Current() {
            v.mouse_aim_sens.load(), v.mouse_vertical.load(), int(v.mouse_invert_x.load()), v.mouse_scope_sens.load(),
            int(v.mouse_scope_on.load()));
     Append(text, "push_steer_classic=%d\n", int(v.push_steer_classic.load()));
+    Append(text, "post_effects_off=%s\n", PostEffectsText(v.post_effects_off).c_str());
     Append(text, "walk_toggle=%d\nwalk_speed=%.2f\nvibration=%d\n", int(v.walk_toggle.load()), v.walk_speed.load(),
            int(v.vibration.load()));
     {
@@ -501,6 +559,7 @@ KeyValues Current() {
         text += "pad_map=" + v.pad_map + "\nkey_map=" + v.key_map + "\nmouse_map=" + v.mouse_map + "\n";
         text += "menu_pad=" + v.menu_pad + "\nmenu_key=" + v.menu_key + "\n";
     }
+    Append(text, "volumetric_flashlight_level=%d\n", std::max(0, v.volumetric_flashlight_level.load()));
     KeyValues values;
     for (size_t at = 0; at < text.size();) {
         const size_t line_end = text.find('\n', at);
@@ -626,6 +685,10 @@ extern "C" int gow3gpu_settings_fade_distance(void) {
     return Gow3Settings::Get().fade_distance;
 }
 
+extern "C" int gow3gpu_settings_texture_quality(void) {
+    return Gow3Settings::Get().texture_quality.load(std::memory_order_relaxed);
+}
+
 extern "C" int gow3gpu_settings_sun_shadow_distance(void) {
     return Gow3Settings::Get().sun_shadow_distance;
 }
@@ -675,6 +738,10 @@ extern "C" int gow3gpu_pc_setting(int setting) {
     case GOW3_PC_FPS_LIMIT: return std::max(0, G::IndexOf(G::FpsLimits, s.fps_limit.load(), int(G::FpsLimits.size()) - 1));
     case GOW3_PC_ANTI_ALIASING: return AntiAliasingIndex();
     case GOW3_PC_SHARPENING: return s.rcas_strength;
+    case GOW3_PC_FIRE_SHADOWS: return s.fire_shadows.load();
+    case GOW3_PC_TEXTURE_QUALITY: return s.texture_quality == 1 ? 0 : 1; // Low, High
+    case GOW3_PC_DETAIL_DISTANCE: return s.fade_distance;
+    case GOW3_PC_VOLUMETRIC_FLASHLIGHT: return std::max(0, s.volumetric_flashlight_level.load());
     case GOW3_PC_PERF_OVERLAY: return s.show_fps ? 1 : 0;
     case GOW3_PC_MOUSE_SENS: return Percent(s.mouse_sens);
     case GOW3_PC_MOUSE_AIM_SENS: return Percent(s.mouse_aim_sens);
@@ -687,7 +754,10 @@ extern "C" int gow3gpu_pc_setting(int setting) {
         const int level = s.anisotropic_filter;
         return level >= 16 ? 4 : level >= 8 ? 3 : level >= 4 ? 2 : level >= 2 ? 1 : 0;
     }
-    default: return 0;
+    default:
+        if (setting >= GOW3_PC_POST_FIRST && setting <= GOW3_PC_POST_LAST)
+            return (s.post_effects_off >> (setting - GOW3_PC_POST_FIRST) & 1u) ? 0 : 1;
+        return 0;
     }
 }
 
@@ -700,6 +770,7 @@ extern "C" int gow3gpu_pc_setting_count(int setting) {
         return AntiAliasingChoices(choices);
     }
     case GOW3_PC_ANISOTROPIC_FILTER: return 5; // Off, 2x, 4x, 8x, 16x
+    case GOW3_PC_VOLUMETRIC_FLASHLIGHT: return 4;
     default: return 2;
     }
 }
@@ -709,6 +780,10 @@ extern "C" const char* gow3gpu_pc_setting_choice(int setting, int index) {
     if (setting == GOW3_PC_FPS_LIMIT) {
         static const char* const names[] = {"30", "40", "45", "50", "55", "60", "75", "90", "100", "120"};
         static_assert(std::size(names) == G::FpsLimits.size());
+        return index >= 0 && index < int(std::size(names)) ? names[index] : nullptr;
+    }
+    if (setting == GOW3_PC_TEXTURE_QUALITY) {
+        static const char* const names[] = {"Low", "High"};
         return index >= 0 && index < int(std::size(names)) ? names[index] : nullptr;
     }
     if (setting == GOW3_PC_ANISOTROPIC_FILTER) {
@@ -748,6 +823,10 @@ extern "C" void gow3gpu_pc_setting_set(int setting, int value) {
         break;
     }
     case GOW3_PC_SHARPENING: s.rcas_strength = std::clamp(value, 0, 100); break;
+    case GOW3_PC_FIRE_SHADOWS: s.fire_shadows = value == 1; break;
+    case GOW3_PC_TEXTURE_QUALITY: s.texture_quality = value == 0 ? 1 : 0; break;
+    case GOW3_PC_DETAIL_DISTANCE: s.fade_distance = std::clamp(value, 100, 400); break;
+    case GOW3_PC_VOLUMETRIC_FLASHLIGHT: s.volumetric_flashlight_level = std::clamp(value, 0, 3); break;
     case GOW3_PC_PERF_OVERLAY: s.show_fps = value != 0; break;
     case GOW3_PC_MOUSE_SENS: s.mouse_sens = std::clamp(value, 10, 500) / 100.0f; controls = true; break;
     case GOW3_PC_MOUSE_AIM_SENS: s.mouse_aim_sens = std::clamp(value, 10, 500) / 100.0f; controls = true; break;
@@ -757,9 +836,20 @@ extern "C" void gow3gpu_pc_setting_set(int setting, int value) {
     case GOW3_PC_MOUSE_INVERT: s.mouse_invert = value != 0; controls = true; break;
     case GOW3_PC_VIBRATION: s.vibration = value != 0; controls = true; break;
     case GOW3_PC_ANISOTROPIC_FILTER: s.anisotropic_filter = std::clamp(value, 0, 4) ? 1 << std::clamp(value, 1, 4) : 0; break;
-    default: return;
+    default:
+        if (setting < GOW3_PC_POST_FIRST || setting > GOW3_PC_POST_LAST) return;
+        {
+            const unsigned bit = 1u << (setting - GOW3_PC_POST_FIRST);
+            if (value) s.post_effects_off &= ~bit;
+            else s.post_effects_off |= bit;
+        }
+        break;
     }
     if (controls) Gow3Settings::ControlsChanged();
+}
+
+extern "C" unsigned gow3gpu_post_effects_off(void) {
+    return Gow3Settings::Get().post_effects_off.load(std::memory_order_relaxed);
 }
 
 extern "C" void gow3gpu_pc_settings_save(void) {

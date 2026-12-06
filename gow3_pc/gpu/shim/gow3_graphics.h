@@ -15,6 +15,18 @@ inline constexpr std::array<std::string_view, DisplayModeCount> DisplayModeKeys 
 inline constexpr std::array<const char*, DisplayModeCount> DisplayModeNames = {
     "Windowed", "Borderless", "Fullscreen"};
 
+/// 28 Nov 2026: the Vulkan present mode of each VSync state (vk_swapchain.cpp FindPresentMode;
+/// the launcher's VSync list). VSync on: fifo (a queue, each refresh shows the next frame),
+/// relaxed (a frame later than one refresh is shown at once, with a tear, instead of waiting a
+/// whole refresh more), latest_ready (each refresh shows the newest finished frame). VSync off:
+/// mailbox (the newest frame at each refresh, no tearing), immediate (at once, with tearing).
+enum VsyncOnMode : int { Fifo = 0, FifoRelaxed = 1, FifoLatestReady = 2, VsyncOnModeCount };
+inline constexpr std::array<std::string_view, VsyncOnModeCount> VsyncOnModeKeys = {
+    "fifo", "relaxed", "latest_ready"};
+enum VsyncOffMode : int { Mailbox = 0, Immediate = 1, VsyncOffModeCount };
+inline constexpr std::array<std::string_view, VsyncOffModeCount> VsyncOffModeKeys = {
+    "mailbox", "immediate"};
+
 /// Present rate limits: at most 120; faster, movement timing broke in an earlier game of the
 /// engine (at 140-160 FPS running slowed and the player fell through the world).
 inline constexpr int MaxFpsLimit = 120;
@@ -38,6 +50,12 @@ constexpr int IndexOf(const std::array<T, N>& values, const T& value, int fallba
 
 inline int ParseDisplayMode(std::string_view text) {
     return IndexOf(DisplayModeKeys, text, Windowed);
+}
+inline int ParseVsyncOnMode(std::string_view text) {
+    return IndexOf(VsyncOnModeKeys, text, Fifo);
+}
+inline int ParseVsyncOffMode(std::string_view text) {
+    return IndexOf(VsyncOffModeKeys, text, Mailbox);
 }
 /// A listed limit; unlimited (0) and faster ones (earlier lists had 144-240) are the maximum.
 inline int ParseFpsLimit(int value) {

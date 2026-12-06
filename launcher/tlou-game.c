@@ -111,9 +111,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR arguments, int
     if (started) {
         CloseHandle(process.hThread);
         /* Still running: the game was started. Gone at once: Python or the script failed. */
-        if (WaitForSingleObject(process.hProcess, FAILED_WITHIN_MS) == WAIT_TIMEOUT)
+        if (WaitForSingleObject(process.hProcess, FAILED_WITHIN_MS) == WAIT_TIMEOUT) {
             code = 0;
-        else
+            /* RecompLauncher (RECOMPLAUNCHER=1) follows the game through this process: its play
+             * time, save backups and crash reports start when it exits, so stay until the game
+             * closes and pass on its exit code. */
+            static wchar_t managed[8];
+            DWORD set = GetEnvironmentVariableW(L"RECOMPLAUNCHER", managed, 8);
+            if (set == 1 && managed[0] == L'1') {
+                WaitForSingleObject(process.hProcess, INFINITE);
+                GetExitCodeProcess(process.hProcess, &code);
+                CloseHandle(process.hProcess);
+                return (int)code;
+            }
+        } else
             GetExitCodeProcess(process.hProcess, &code);
         CloseHandle(process.hProcess);
     }

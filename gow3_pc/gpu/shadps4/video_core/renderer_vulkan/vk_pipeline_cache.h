@@ -274,6 +274,12 @@ private:
     bool MergeWarmStage(WarmStage& stage);
     void PumpWarmUp();
     void StopWarmUp();
+    /// gow3 5 Dec 2026 (GOW3_PRECOMPILE): after the background warm-up, the stored graphics
+    /// pipelines it left out are checked on its threads; those without a pipeline binary for
+    /// this driver (a new driver, a seed cache) are compiled once so the binary is saved, and
+    /// thrown away. Once per driver (the stamp blob "precompile-stamp").
+    void StartPrecompile(BackgroundWarmup& warm);
+    void RunPrecompilePass(BackgroundWarmup& warm);
     /// gow3 25 Oct 2026: the cached pipelines in order of their last use, most recent first, for
     /// the next background warm-up (vk_pipeline_serialization.cpp).
     void NoteWarmupOrder();

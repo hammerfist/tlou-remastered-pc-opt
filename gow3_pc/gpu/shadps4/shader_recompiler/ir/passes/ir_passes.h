@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstdlib>
+
 #include "shader_recompiler/ir/basic_block.h"
 #include "shader_recompiler/ir/passes/resource_pass.h"
 #include "shader_recompiler/ir/program.h"
@@ -66,6 +68,16 @@ void AoCenterTexelPass(IR::Program& program);
 void UniformBarrierPass(IR::Program& program);
 inline bool& UniformBarriersOn() {
     static bool on = false;
+    return on;
+}
+/// gow3 28 Nov 2026 (The Last of Us, puddle reflections): implicit-level samples of cube maps
+/// take gradients of the direction (emit_spirv_image.cpp CubeGradients) instead of the face
+/// coordinates, which jump at the cube's edges. GOW3_CUBE_GRADIENTS=0: off.
+inline bool CubeGradientsOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("GOW3_CUBE_GRADIENTS");
+        return !(env && env[0] == '0');
+    }();
     return on;
 }
 /// gow3 10 Nov 2026 (from BilalReloaded's port 0.8.4): LDS accesses bounds-checked like the PS4

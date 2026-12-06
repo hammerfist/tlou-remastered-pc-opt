@@ -228,6 +228,24 @@ struct ImageResource {
                    : 1;
     }
 };
+
+/// gow3 28 Nov 2026 (The Last of Us Remastered, puddle reflections showed the cube's edges and
+/// corner): a cube map only sampled (no texel loads, size queries, offsets or writes) is read
+/// through a Vulkan cube view, which filters across faces like GCN; the shader turns the face
+/// coordinates the game computed back into a direction. Others stay 2D arrays of their faces.
+/// GOW3_CUBE_VIEWS=0: every cube map as a 2D array (as before).
+inline bool CubeViewsOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("GOW3_CUBE_VIEWS");
+        return !(env && env[0] == '0');
+    }();
+    return on;
+}
+
+inline bool SampledAsCube(const AmdGpu::Image& image, const ImageResource& desc) {
+    return CubeViewsOn() && image.IsCube() && !desc.is_written && !desc.is_atomic &&
+           !desc.needs_native && !desc.is_r128;
+}
 using ImageResourceList = boost::container::static_vector<ImageResource, NUM_IMAGES>;
 
 struct SamplerResource {

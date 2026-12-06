@@ -115,5 +115,7 @@ void runtime_savedata_report(void);
 #define RUNTIME_SAVE_PARAM_SIZE 1328
 int runtime_savedata_param(int32_t user, const char *dir, void *param);
 int runtime_savedata_icon(int32_t user, const char *dir, char *out, size_t size);
+/* Deletes a save (moves it to <user>/savedata-deleted/...); 0 when done, -1 if not (mounted). */
+int runtime_savedata_trash(int32_t user, const char *dir);
 void runtime_thread_attach_host(const char *name);
 #endif

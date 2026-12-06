@@ -161,7 +161,10 @@ std::atomic<bool> choice_active{false};
 std::string choice_title;
 std::vector<std::string> choice_items;
 int choice_index = 0;
-std::atomic<int> choice_result{-1}; // -1 open, -2 cancelled, else the chosen index
+std::atomic<int> choice_result{-1}; // -1 open, -2 cancelled, <= -3 delete -3 - index, else the chosen index
+// gow3 28 Nov 2026 (the Uncharted port's 3f1905f): entries from choice_deletable on can be deleted
+// (Triangle / Y or Delete, pressed twice: the first press arms choice_delete_armed); -1: none.
+int choice_deletable = -1, choice_delete_armed = -1;
 // Save pictures: decoded by BeginChoice, made textures on the present thread (null = none).
 // Closed lists' textures wait in choice_retired until the backend has destroyed them.
 std::vector<Gow3Png::Image> choice_pictures;
@@ -494,18 +497,20 @@ void ImageTab() {
         ImGui::EndDisabled();
         ImGui::EndTable();
     }
-    ImGui::SeparatorText("Draw distance (experimental)");
-    if (BeginRows("##draw_distance")) {
+    ImGui::SeparatorText("Game quality");
+    if (BeginRows("##game_quality")) {
         if (!runtime_gamesettings_active()) {
-            InfoRow("Draw distances", "Not available in this game yet");
+            InfoRow("Quality options", "Not available with this game version");
         }
         ImGui::BeginDisabled(!runtime_gamesettings_active());
-        SliderRow("Object fade distance", s.fade_distance, 100, 400, "%d%%",
-                  "How far away objects and details fade in (100% = the game's own). Higher costs some FPS.");
-        SliderRow("Sun shadow distance", s.sun_shadow_distance, 100, 300, "%d%%",
-                  "How far the sun's shadows reach (100% = the game's 40 m).");
-        SliderRow("Light shadow distance", s.light_shadow_distance, 100, 300, "%d%%",
-                  "How far shadows of lamps and torches reach (100% = the game's 40 m).");
+        static const char* const texture_labels[] = {"High (the game's own)", "Low"};
+        static const int texture_values[] = {0, 1};
+        ChoiceRow("Texture quality", s.texture_quality, texture_labels, texture_values, 2,
+                  "Low stops loading the textures' high-resolution versions: blurrier surfaces, about "
+                  "200 MB less video memory and less disk reading. For 2 GB cards and slow disks.");
+        SliderRow("Object detail distance", s.fade_distance, 100, 400, "%d%%",
+                  "How far away objects and characters keep their detailed models (100% = the game's "
+                  "own). Higher costs some FPS.");
         ImGui::EndDisabled();
         ImGui::EndTable();
     }
@@ -1538,6 +1543,12 @@ void ChoiceBox() {
     }
     ImGui::Separator();
     ImGui::TextDisabled("Up/Down or D-pad: choose   Enter or Cross (A): OK   Esc or Circle (B): cancel");
+    if (choice_delete_armed >= 0 && choice_delete_armed == choice_index) {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f),
+                           "Press Triangle (Y) or Delete AGAIN to delete this save (it goes to savedata-deleted)");
+    } else if (choice_deletable >= 0 && choice_index >= choice_deletable) {
+        ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.45f, 1.0f), "Triangle (Y) or Delete: delete this save");
+    }
     ImGui::End();
 }
 
@@ -1885,22 +1896,39 @@ void UpdateChoiceTextures() {
 // (held neutral by CapturesInput).
 bool HandleChoiceEvent(const SDL_Event& event) {
     int move = 0, finish = 0; // finish: 1 accept, 2 cancel
+    bool erase = false;       // Triangle (Y) or Delete: delete the entry (twice)
     if (event.type == SDL_EVENT_KEY_DOWN) {
         const SDL_Keycode key = event.key.key;
         move = key == SDLK_UP || key == SDLK_W ? -1 : key == SDLK_DOWN || key == SDLK_S ? 1 : 0;
         finish = key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE ? 1
                  : key == SDLK_ESCAPE || key == SDLK_BACKSPACE                   ? 2
                                                                                  : 0;
+        erase = key == SDLK_DELETE && !event.key.repeat;
     } else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
         const u8 button = event.gbutton.button;
         move = button == SDL_GAMEPAD_BUTTON_DPAD_UP ? -1 : button == SDL_GAMEPAD_BUTTON_DPAD_DOWN ? 1 : 0;
         finish = button == SDL_GAMEPAD_BUTTON_SOUTH ? 1 : button == SDL_GAMEPAD_BUTTON_EAST ? 2 : 0;
+        erase = button == SDL_GAMEPAD_BUTTON_NORTH;
     } else {
         return event.type == SDL_EVENT_KEY_UP || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP;
     }
     const int count = int(choice_items.size());
     if (move && count) {
         choice_index = (choice_index + move + count) % count;
+    }
+    if (move || finish) {
+        choice_delete_armed = -1;
+    }
+    if (erase && choice_deletable >= 0 && choice_index >= choice_deletable && choice_index < count) {
+        if (choice_delete_armed != choice_index) {
+            choice_delete_armed = choice_index; // the first press asks for a second one
+            return true;
+        }
+        choice_delete_armed = -1;
+        choice_result = -3 - choice_index;
+        choice_active = false;
+        RetireChoiceTextures();
+        return true;
     }
     if (finish) {
         choice_result = finish == 1 && count ? choice_index : -2;
@@ -2082,7 +2110,7 @@ void ShowPreview(int index) {
 }
 
 void BeginChoice(const std::string& title, const std::vector<std::string>& items,
-                 std::vector<Gow3Png::Image> pictures, int focus) {
+                 std::vector<Gow3Png::Image> pictures, int focus, int deletable_from) {
     std::scoped_lock lock{imgui_mutex};
     RetireChoiceTextures();
     choice_pictures = std::move(pictures);
@@ -2090,6 +2118,8 @@ void BeginChoice(const std::string& title, const std::vector<std::string>& items
     choice_title = title;
     choice_items = items;
     choice_index = focus >= 0 && focus < int(items.size()) ? focus : 0;
+    choice_deletable = deletable_from >= 0 && deletable_from < int(items.size()) ? deletable_from : -1;
+    choice_delete_armed = -1;
     choice_result = -1;
     choice_active = true;
 }

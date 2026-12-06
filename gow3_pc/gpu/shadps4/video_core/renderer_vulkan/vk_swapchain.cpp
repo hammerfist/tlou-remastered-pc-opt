@@ -5,9 +5,13 @@
 #include <algorithm>
 #include <cstdio>
 #include <limits>
+#include <string>
+#include <thread>
+#include <tuple>
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
+#include "gow3_graphics.h"
 #include "gow3_settings.h"
 #include "gow3_toggles.h"
 #include "imgui/renderer/imgui_core.h"
@@ -160,7 +164,9 @@ bool Swapchain::Present() {
         Gow3Stats::WaitTimer timer{Gow3Stats::present_ns};
         result = instance.GetPresentQueue().presentKHR(present_info);
     }
-    if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
+    if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR ||
+        result == vk::Result::eErrorSurfaceLostKHR) {
+        // gow3: a lost surface is replaced in Create (SetSurfaceProperties).
         needs_recreation = true;
     } else {
         ASSERT_MSG(result == vk::Result::eSuccess, "Swapchain presentation failed: {}",
@@ -212,6 +218,7 @@ void Swapchain::FindPresentFormat() {
 }
 
 void Swapchain::FindPresentMode() {
+    present_choice = PresentChoice();
     const auto [modes_result, modes] =
         instance.GetPhysicalDevice().getSurfacePresentModesKHR(surface);
     if (modes_result != vk::Result::eSuccess) {
@@ -223,17 +230,53 @@ void Swapchain::FindPresentMode() {
 
     // gow3: VSync on is Fifo (no tearing, waits for the display); off is Mailbox when the
     // driver has it, else Immediate (tearing allowed), else Fifo.
-    vsync = Gow3Settings::Get().vsync;
+    // gow3 28 Nov 2026: each state's mode is a choice (vsync_on_mode, vsync_off_mode in the
+    // settings; Gow3Graphics::VsyncOnMode): on, Fifo, Fifo Relaxed or Fifo Latest Ready; off,
+    // Mailbox or Immediate. A mode the driver lacks falls back to the default chain above.
+    const auto& settings = Gow3Settings::Get();
+    const bool vsync = settings.vsync;
     const auto has = [&](vk::PresentModeKHR mode) { return std::ranges::find(modes, mode) != modes.cend(); };
-    present_mode = vsync ? vk::PresentModeKHR::eFifo
-                   : has(vk::PresentModeKHR::eMailbox) ? vk::PresentModeKHR::eMailbox
-                   : has(vk::PresentModeKHR::eImmediate) ? vk::PresentModeKHR::eImmediate
-                                                         : vk::PresentModeKHR::eFifo;
-    std::printf("Swapchain: VSync %s (%s)\n", vsync ? "on" : "off", vk::to_string(present_mode).c_str());
+    vk::PresentModeKHR wanted = vk::PresentModeKHR::eFifo;
+    if (vsync) {
+        switch (settings.vsync_on_mode.load()) {
+        case Gow3Graphics::FifoRelaxed: wanted = vk::PresentModeKHR::eFifoRelaxed; break;
+        case Gow3Graphics::FifoLatestReady:
+            // Its device extension must be on as well (vk_instance.cpp).
+            if (instance.IsFifoLatestReadySupported()) {
+                wanted = vk::PresentModeKHR::eFifoLatestReadyEXT;
+            }
+            break;
+        default: break;
+        }
+    } else {
+        wanted = settings.vsync_off_mode.load() == Gow3Graphics::Immediate ? vk::PresentModeKHR::eImmediate
+                                                                           : vk::PresentModeKHR::eMailbox;
+    }
+    present_mode = has(wanted)                                ? wanted
+                   : vsync                                    ? vk::PresentModeKHR::eFifo
+                   : has(vk::PresentModeKHR::eMailbox)        ? vk::PresentModeKHR::eMailbox
+                   : has(vk::PresentModeKHR::eImmediate)      ? vk::PresentModeKHR::eImmediate
+                                                              : vk::PresentModeKHR::eFifo;
+    static bool listed = false;
+    if (!listed) {
+        listed = true;
+        std::string names;
+        for (const auto mode : modes) {
+            names += (names.empty() ? "" : ", ") + vk::to_string(mode);
+        }
+        std::printf("Swapchain: present modes of this display and GPU: %s\n", names.c_str());
+    }
+    std::printf("Swapchain: VSync %s (%s%s)\n", vsync ? "on" : "off", vk::to_string(present_mode).c_str(),
+                present_mode != wanted ? (", " + vk::to_string(wanted) + " unavailable").c_str() : "");
+}
+
+int Swapchain::PresentChoice() {
+    const auto& settings = Gow3Settings::Get();
+    return settings.vsync ? 10 + settings.vsync_on_mode.load() : settings.vsync_off_mode.load();
 }
 
 void Swapchain::UpdateVsync() {
-    if (Gow3Settings::Get().vsync == vsync) {
+    if (PresentChoice() == present_choice) {
         return;
     }
     if (const auto result = instance.GetDevice().waitIdle(); result != vk::Result::eSuccess) {
@@ -244,9 +287,35 @@ void Swapchain::UpdateVsync() {
     Recreate(width, height);
 }
 
+void Swapchain::RecreateSurface() {
+    // gow3: a lost surface (Wine/Proton on Linux drops the window's host surface when the
+    // window is minimized, goes fullscreen or the compositor restarts) never comes back; only
+    // a new surface on the same window does. The swapchain on the old one is already gone
+    // (Create destroys it first).
+    instance.GetInstance().destroySurfaceKHR(surface);
+    surface = CreateSurface(instance.GetInstance(), window);
+    const vk::Format old_format = surface_format.format;
+    FindPresentFormat();
+    FindPresentMode();
+    if (surface_format.format != old_format && !needs_hdr) {
+        ImGui::Core::OnSurfaceFormatChange(surface_format.format);
+    }
+    std::printf("Swapchain: surface lost, created a new one on the window\n");
+    std::fflush(stdout);
+}
+
 void Swapchain::SetSurfaceProperties() {
-    const auto [capabilities_result, capabilities] =
+    auto [capabilities_result, capabilities] =
         instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
+    for (int attempt = 0;
+         capabilities_result == vk::Result::eErrorSurfaceLostKHR && attempt < 3; ++attempt) {
+        if (attempt > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        RecreateSurface();
+        std::tie(capabilities_result, capabilities) =
+            instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
+    }
     ASSERT_MSG(capabilities_result == vk::Result::eSuccess,
                "Failed to query surface capabilities: {}", vk::to_string(capabilities_result));
 
@@ -292,6 +361,7 @@ void Swapchain::Destroy() {
 
     if (swapchain) {
         device.destroySwapchainKHR(swapchain);
+        swapchain = nullptr;
     }
 
     for (const auto& sem : image_acquired) {

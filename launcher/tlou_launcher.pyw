@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import random
+import struct
 import subprocess
 import sys
 import threading
@@ -68,7 +69,7 @@ def resolution_label(size):
     gcd = math.gcd(width, height)
     return f"{width}x{height} ({width // gcd}:{height // gcd})"
 DEFAULT_SWITCHES = {"motion_blur": False, "job_sleep": True, "profile": False, "background_shaders": True,
-                    "pro_shadows": True, "ambient_half": True, "quarter_depth": True, "low_vram": "auto",
+                    "pro_shadows": False, "ambient_half": True, "quarter_depth": True, "low_vram": "auto",
                     "volumetric_rays": False}
 # Video memory (GOW3_LOW_VRAM, gpu/shadps4/video_core/renderer_vulkan/vk_low_vram.h): auto turns the
 # low video memory mode on for cards of 3 GB or less; 2-3 GB forces it, 4 GB or more turns it off.
@@ -181,7 +182,15 @@ STARTUP = [
         ("Aquecer só os 1.000 shaders mais recentes (menos RAM)", "GOW3_WARMUP_LIMIT", "1000", "0", True),
         ("Duas threads no aquecimento de shaders (NVIDIA)", "GOW3_WARMUP_THREADS", "2", "0", True),
         ("Workers de jobs ociosos esperam 1 ms (não 10)", "TLOU_JOB_SLEEP_MS", "1", "10", True),
-        ("Enviar o quadro à GPU em partes (mais lento na GTX 1050 Ti)", "GOW3_EARLY_SUBMIT", "1", "0", False),
+        # 26 Nov 2026: the game's loads go forward per loading-screen frame (gpu/shim/gow3_loading.h);
+        # off: the loading screen keeps the frame limit (60 FPS: a load of 91 s instead of ~27).
+        ("Telas de loading sem limite de FPS (carrega mais rápido)", "GOW3_LOADING_UNCAP", "1", "0", True),
+        # PR #242: during a loading screen the game's package login runs all its pending
+        # callbacks per call, not one per frame (tools/probe_tlou.py package_login_batch_patch).
+        ("Login de pacotes em lote no loading (carrega mais rápido)", "TLOU_FAST_LOADING", "1", "0", True),
+        # 5 Dec 2026: what is recorded goes to the GPU when it has run out of work (vk_rasterizer.cpp
+        # MaybeSubmitEarly, =idle); off on AMD whatever this says.
+        ("Enviar o quadro à GPU quando ela fica sem trabalho (exceto AMD)", "GOW3_EARLY_SUBMIT", "idle", "0", True),
     ]),
 ]
 
@@ -962,15 +971,33 @@ DEBUG_TEXT = {
         'Bezczynne wątki zadań czekają 1 ms (nie 10)',
         'Простаивающие обработчики задач ждут 1 мс (не 10)',
         '待機中のジョブワーカーは1 ms待機 (10 msではなく)'),
-    'Enviar o quadro à GPU em partes (mais lento na GTX 1050 Ti)': (
-        'Send the frame to the GPU in parts (slower on a GTX 1050 Ti)',
-        'Enviar el fotograma a la GPU por partes (más lento en una GTX 1050 Ti)',
-        'Envoyer l’image au GPU par morceaux (plus lent sur une GTX 1050 Ti)',
-        'Frame in Teilen an die GPU senden (langsamer auf einer GTX 1050 Ti)',
-        'Inviare il fotogramma alla GPU a pezzi (più lento su una GTX 1050 Ti)',
-        'Wysyłaj klatkę do GPU w częściach (wolniej na GTX 1050 Ti)',
-        'Отправлять кадр на GPU частями (медленнее на GTX 1050 Ti)',
-        'フレームを分割してGPUに送信 (GTX 1050 Tiでは低速)'),
+    'Telas de loading sem limite de FPS (carrega mais rápido)': (
+        'Loading screens without the FPS limit (faster loads)',
+        'Pantallas de carga sin límite de FPS (carga más rápida)',
+        'Écrans de chargement sans limite de FPS (chargement plus rapide)',
+        'Ladebildschirme ohne FPS-Limit (schnelleres Laden)',
+        'Schermate di caricamento senza limite di FPS (caricamento più rapido)',
+        'Ekrany ładowania bez limitu FPS (szybsze wczytywanie)',
+        'Экраны загрузки без ограничения FPS (быстрее загрузка)',
+        'ロード画面で FPS 制限を解除 (ロードが速くなる)'),
+    'Login de pacotes em lote no loading (carrega mais rápido)': (
+        'Batched package login on loading screens (faster loads)',
+        'Login de paquetes por lotes en la carga (carga más rápida)',
+        'Connexion des paquets par lots au chargement (chargement plus rapide)',
+        'Paket-Login gebündelt beim Laden (schnelleres Laden)',
+        'Login dei pacchetti in blocco durante il caricamento (caricamento più rapido)',
+        'Logowanie pakietów zbiorczo podczas wczytywania (szybsze wczytywanie)',
+        'Пакетный вход пакетов при загрузке (быстрее загрузка)',
+        'ロード中にパッケージのログインを一括処理 (ロードが速くなる)'),
+    'Enviar o quadro à GPU quando ela fica sem trabalho (exceto AMD)': (
+        'Send the frame to the GPU when it runs out of work (not on AMD)',
+        'Enviar el fotograma a la GPU cuando se queda sin trabajo (excepto AMD)',
+        'Envoyer l’image à la GPU quand elle n’a plus de travail (sauf AMD)',
+        'Bild an die GPU senden, wenn sie keine Arbeit mehr hat (außer AMD)',
+        'Inviare il frame alla GPU quando rimane senza lavoro (tranne AMD)',
+        'Wysyłaj klatkę do GPU, gdy nie ma już pracy (oprócz AMD)',
+        'Отправлять кадр в GPU, когда у неё кончается работа (кроме AMD)',
+        'GPUの作業がなくなったらフレームを送信 (AMD以外)'),
 }
 
 # Controls window: the keyboard and mouse maps the game reads from tlou.ini (key_map, mouse_map:
@@ -1515,8 +1542,8 @@ CONTROL_TEXT = {
 # The art is the player's own dump's (sce_sys), read at run time: no game file in the repository.
 ART = ["sce_sys/pic1.png", "sce_sys/pic0.png"]
 # Folders the player can change; empty is the default. {key: (text key, default)}.
-FOLDERS = {"game": ("game_folder", GAME), "update": ("update_folder", None), "saves": ("saves_folder", USER),
-           "cache": ("cache_folder", USER / "cache")}   # the update's default is found next to the game folder
+FOLDERS = {"game": ("game_folder", GAME), "saves": ("saves_folder", USER), "cache": ("cache_folder", USER / "cache")}
+# The update is the one next to the game folder (tools/probe_tlou.py find_update).
 UI_LANGUAGES = {"pt": "Português", "en": "English", "es": "Español", "fr": "Français", "de": "Deutsch",
                 "it": "Italiano", "pl": "Polski", "ru": "Русский", "ja": "日本語"}
 KEYS = ("subtitle video game language ui_language display resolution fps upscaler quality vsync show_fps "
@@ -1540,7 +1567,7 @@ TEXT_TABLE = {
            "Cache de shaders",
            "Procurar",
            "Padrão",
-           "Sem uma pasta escolhida, a atualização é procurada ao lado da pasta do jogo, com '-patch' no nome. Mudar a pasta de saves ou de cache não move os arquivos: o jogo começa sem saves, ou recompila os shaders.",
+           "A atualização é procurada ao lado da pasta do jogo, com '-patch' no nome. Mudar a pasta de saves ou de cache não move os arquivos: o jogo começa sem saves, ou recompila os shaders.",
            "Esta pasta não tem eboot.bin",
            "Compilar shaders em segundo plano", "Controles", "Sombras do PS4 Pro (maior resolução)"],
     "en": ["PC port", "Video", "Game", "Language", "Launcher language", "Display mode", "Resolution",
@@ -1557,7 +1584,7 @@ TEXT_TABLE = {
            "Shader cache",
            "Browse",
            "Default",
-           "Without a folder chosen, the update is looked for beside the game folder, with '-patch' in its name. Changing the saves or cache folder does not move the files: the game starts with no saves, or compiles its shaders again.",
+           "The update is looked for beside the game folder, with '-patch' in its name. Changing the saves or cache folder does not move the files: the game starts with no saves, or compiles its shaders again.",
            "This folder has no eboot.bin",
            "Compile shaders in the background", "Controls", "PS4 Pro shadows (higher resolution)"],
     "es": ["Port para PC", "Vídeo", "Juego", "Idioma", "Idioma del launcher", "Modo de pantalla",
@@ -1575,7 +1602,7 @@ TEXT_TABLE = {
            "Caché de shaders",
            "Examinar",
            "Predeterminada",
-           "Sin una carpeta elegida, la actualización se busca junto a la carpeta del juego, con '-patch' en el nombre. Cambiar la carpeta de partidas o de caché no mueve los archivos: el juego empieza sin partidas o vuelve a compilar los shaders.",
+           "La actualización se busca junto a la carpeta del juego, con '-patch' en el nombre. Cambiar la carpeta de partidas o de caché no mueve los archivos: el juego empieza sin partidas o vuelve a compilar los shaders.",
            "Esta carpeta no tiene eboot.bin",
            "Compilar shaders en segundo plano", "Controles", "Sombras de PS4 Pro (mayor resolución)"],
     "fr": ["Portage PC", "Vidéo", "Jeu", "Langue", "Langue du launcher", "Mode d'affichage", "Résolution",
@@ -1593,7 +1620,7 @@ TEXT_TABLE = {
            "Cache des shaders",
            "Parcourir",
            "Par défaut",
-           "Sans dossier choisi, la mise à jour est cherchée à côté du dossier du jeu, avec '-patch' dans son nom. Changer le dossier des sauvegardes ou du cache ne déplace pas les fichiers : le jeu démarre sans sauvegardes ou recompile ses shaders.",
+           "La mise à jour est cherchée à côté du dossier du jeu, avec '-patch' dans son nom. Changer le dossier des sauvegardes ou du cache ne déplace pas les fichiers : le jeu démarre sans sauvegardes ou recompile ses shaders.",
            "Ce dossier ne contient pas eboot.bin",
            "Compiler les shaders en arrière-plan", "Commandes", "Ombres de la PS4 Pro (meilleure résolution)"],
     "de": ["PC-Port", "Video", "Spiel", "Sprache", "Launcher-Sprache", "Anzeigemodus", "Auflösung", "FPS-Limit",
@@ -1611,7 +1638,7 @@ TEXT_TABLE = {
            "Shader-Cache",
            "Durchsuchen",
            "Standard",
-           "Ohne gewählten Ordner wird das Update neben dem Spielordner gesucht, mit '-patch' im Namen. Ein anderer Ordner für Spielstände oder Cache verschiebt die Dateien nicht: Das Spiel startet ohne Spielstände oder kompiliert die Shader neu.",
+           "Das Update wird neben dem Spielordner gesucht, mit '-patch' im Namen. Ein anderer Ordner für Spielstände oder Cache verschiebt die Dateien nicht: Das Spiel startet ohne Spielstände oder kompiliert die Shader neu.",
            "Dieser Ordner enthält keine eboot.bin",
            "Shader im Hintergrund kompilieren", "Steuerung", "PS4-Pro-Schatten (höhere Auflösung)"],
     "it": ["Port per PC", "Video", "Gioco", "Lingua", "Lingua del launcher", "Modalità schermo",
@@ -1629,7 +1656,7 @@ TEXT_TABLE = {
            "Cache degli shader",
            "Sfoglia",
            "Predefinita",
-           "Senza una cartella scelta, l'aggiornamento viene cercato accanto alla cartella del gioco, con '-patch' nel nome. Cambiare la cartella dei salvataggi o della cache non sposta i file: il gioco parte senza salvataggi o ricompila gli shader.",
+           "L'aggiornamento viene cercato accanto alla cartella del gioco, con '-patch' nel nome. Cambiare la cartella dei salvataggi o della cache non sposta i file: il gioco parte senza salvataggi o ricompila gli shader.",
            "Questa cartella non contiene eboot.bin",
            "Compila gli shader in background", "Comandi", "Ombre di PS4 Pro (risoluzione più alta)"],
     "pl": ["Port na PC", "Obraz", "Gra", "Język", "Język launchera", "Tryb ekranu", "Rozdzielczość", "Limit FPS",
@@ -1646,7 +1673,7 @@ TEXT_TABLE = {
            "Pamięć podręczna shaderów",
            "Przeglądaj",
            "Domyślny",
-           "Bez wybranego folderu aktualizacja jest szukana obok folderu gry, z '-patch' w nazwie. Zmiana folderu zapisów lub pamięci podręcznej nie przenosi plików: gra zacznie bez zapisów albo ponownie skompiluje shadery.",
+           "Aktualizacja jest szukana obok folderu gry, z '-patch' w nazwie. Zmiana folderu zapisów lub pamięci podręcznej nie przenosi plików: gra zacznie bez zapisów albo ponownie skompiluje shadery.",
            "Ten folder nie zawiera eboot.bin",
            "Kompiluj shadery w tle", "Sterowanie", "Cienie z PS4 Pro (wyższa rozdzielczość)"],
     "ru": ["Порт для ПК", "Видео", "Игра", "Язык", "Язык лаунчера", "Режим экрана", "Разрешение", "Лимит FPS",
@@ -1664,7 +1691,7 @@ TEXT_TABLE = {
            "Кэш шейдеров",
            "Обзор",
            "По умолчанию",
-           "Если папка не выбрана, обновление ищется рядом с папкой игры, с '-patch' в имени. Смена папки сохранений или кэша не переносит файлы: игра начнётся без сохранений или заново скомпилирует шейдеры.",
+           "Обновление ищется рядом с папкой игры, с '-patch' в имени. Смена папки сохранений или кэша не переносит файлы: игра начнётся без сохранений или заново скомпилирует шейдеры.",
            "В этой папке нет eboot.bin",
            "Компилировать шейдеры в фоне", "Управление", "Тени PS4 Pro (более высокое разрешение)"],
     "ja": ["PC移植版", "映像", "ゲーム", "言語", "ランチャーの言語", "表示モード", "解像度", "FPS上限", "アップスケーラー",
@@ -1680,7 +1707,7 @@ TEXT_TABLE = {
            "シェーダーキャッシュ",
            "参照",
            "既定",
-           "フォルダーを選んでいない場合、アップデートはゲームフォルダーの隣にある名前に「-patch」が付いたフォルダーから探します。セーブやキャッシュのフォルダーを変更してもファイルは移動しません。セーブなしで始まるか、シェーダーが再コンパイルされます。",
+           "アップデートはゲームフォルダーの隣にある名前に「-patch」が付いたフォルダーから探します。セーブやキャッシュのフォルダーを変更してもファイルは移動しません。セーブなしで始まるか、シェーダーが再コンパイルされます。",
            "このフォルダーには eboot.bin がありません",
            "シェーダーをバックグラウンドでコンパイル", "操作設定", "PS4 Proの影(高解像度)"],
 }
@@ -1762,6 +1789,21 @@ VOLUMETRIC_TEXT = {
 }
 for _code, _value in VOLUMETRIC_TEXT.items():
     TEXTS[_code]["volumetric_rays"] = _value
+# PR #245: shadows from fire, lanterns and workbench lamps (gow3.ini fire_shadows, also in the
+# game's PC SETTINGS; src/probe.c submit_fire_point_light).
+EXTRA_SHADOWS_TEXT = {
+    "pt": "Sombras extras do fogo e dos lampiões",
+    "en": "Extra shadows from fire and lanterns",
+    "es": "Sombras extra del fuego y los faroles",
+    "fr": "Ombres supplémentaires du feu et des lanternes",
+    "de": "Zusätzliche Schatten von Feuer und Laternen",
+    "it": "Ombre extra da fuoco e lanterne",
+    "pl": "Dodatkowe cienie od ognia i lampionów",
+    "ru": "Доп. тени от огня и фонарей",
+    "ja": "火とランタンによる追加の影",
+}
+for _code, _value in EXTRA_SHADOWS_TEXT.items():
+    TEXTS[_code]["extra_shadows"] = _value
 # Video memory (LOW_VRAM): the label and its three choices.
 VRAM_TEXT = {
     "pt": ("Memória de vídeo", "Automático", "2-3 GB (modo econômico)", "4 GB ou mais"),
@@ -1792,6 +1834,167 @@ ANISO_TEXT = {
 for _code, (_label, _off) in ANISO_TEXT.items():
     TEXTS[_code].update({"aniso": _label, "aniso_off": _off})
 ANISO_LEVELS = ("2", "4", "8", "16")
+# Texture quality (gow3.ini texture_quality high|low) and object detail distance (gow3.ini
+# fade_distance, percent of the game's LOD distance), also in the game's PC SETTINGS: the labels,
+# the two texture choices and the 100% choice (the game's own); the other percents are numbers.
+QUALITY_TEXT = {
+    "pt": ("Qualidade das texturas", "Alta (padrão do jogo)", "Baixa", "Distância de detalhe", "100% (padrão do jogo)"),
+    "en": ("Texture quality", "High (the game's own)", "Low", "Object detail distance", "100% (the game's own)"),
+    "es": ("Calidad de texturas", "Alta (del juego)", "Baja", "Distancia de detalle", "100% (del juego)"),
+    "fr": ("Qualité des textures", "Élevée (celle du jeu)", "Basse", "Distance des détails", "100 % (celle du jeu)"),
+    "de": ("Texturqualität", "Hoch (Spielstandard)", "Niedrig", "Detaildistanz", "100 % (Spielstandard)"),
+    "it": ("Qualità texture", "Alta (del gioco)", "Bassa", "Distanza dettagli", "100% (del gioco)"),
+    "pl": ("Jakość tekstur", "Wysoka (gry)", "Niska", "Zasięg szczegółów", "100% (gry)"),
+    "ru": ("Качество текстур", "Высокое (как в игре)", "Низкое", "Дальность детализации", "100% (как в игре)"),
+    "ja": ("テクスチャ品質", "高（ゲーム標準）", "低", "詳細表示距離", "100%（ゲーム標準）"),
+}
+for _code, (_label, _high, _low, _detail, _default) in QUALITY_TEXT.items():
+    TEXTS[_code].update({"texture_quality": _label, "texture_high": _high, "texture_low": _low,
+                         "detail_distance": _detail, "detail_default": _default})
+DETAIL_DISTANCES = ("150", "200", "300", "400")
+# VSync (28 Nov 2026): the Vulkan present mode, one list entry each (gow3_graphics.h VsyncOnMode,
+# VsyncOffMode; vk_swapchain.cpp FindPresentMode). {entry: (vsync, ini key of that state's mode,
+# mode)}; a mode the GPU lacks falls back to Mailbox (off) or FIFO (on).
+VSYNC_MODES = {
+    "vs_immediate": (0, "vsync_off_mode", "immediate"),
+    "vs_mailbox": (0, "vsync_off_mode", "mailbox"),
+    "vs_fifo": (1, "vsync_on_mode", "fifo"),
+    "vs_relaxed": (1, "vsync_on_mode", "relaxed"),
+    "vs_latest": (1, "vsync_on_mode", "latest_ready"),
+}
+# The entries' names and the (i) text, in VSYNC_MODES order.
+VSYNC_TEXT = {
+    "pt": (("Desligado (Immediate)", "Sem cortes (Mailbox)", "Ligado (FIFO)", "Adaptativo (FIFO Relaxed)",
+            "Mais recente (FIFO Latest Ready)"),
+           "Como cada quadro vai para a tela. Desligado (Immediate): na hora, com cortes na imagem (tearing), o menor atraso. "
+           "Sem cortes (Mailbox): o quadro mais novo em cada atualização do monitor, sem tearing e sem esperar o monitor. "
+           "Ligado (FIFO): uma fila, sem tearing; abaixo da taxa do monitor os quadros alternam entre 1 e 2 atualizações (engasgos). "
+           "Adaptativo (FIFO Relaxed): como Ligado, mas um quadro atrasado aparece na hora com um corte em vez de esperar mais uma atualização. "
+           "Mais recente (FIFO Latest Ready): como Ligado, mostrando sempre o quadro pronto mais novo."),
+    "en": (("Off (Immediate)", "No tearing (Mailbox)", "On (FIFO)", "Adaptive (FIFO Relaxed)",
+            "Newest (FIFO Latest Ready)"),
+           "How each frame reaches the screen. Off (Immediate): at once, with tearing, the least delay. "
+           "No tearing (Mailbox): the newest frame at each monitor refresh, no tearing and no waiting for the monitor. "
+           "On (FIFO): a queue, no tearing; below the monitor's rate frames alternate between 1 and 2 refreshes (stutter). "
+           "Adaptive (FIFO Relaxed): like On, but a late frame is shown at once with a tear instead of waiting one more refresh. "
+           "Newest (FIFO Latest Ready): like On, always showing the newest finished frame."),
+    "es": (("Desactivado (Immediate)", "Sin cortes (Mailbox)", "Activado (FIFO)", "Adaptativo (FIFO Relaxed)",
+            "Más reciente (FIFO Latest Ready)"),
+           "Cómo llega cada fotograma a la pantalla. Desactivado (Immediate): al instante, con cortes en la imagen (tearing), el menor retraso. "
+           "Sin cortes (Mailbox): el fotograma más nuevo en cada refresco del monitor, sin tearing y sin esperar al monitor. "
+           "Activado (FIFO): una cola, sin tearing; por debajo de la frecuencia del monitor los fotogramas alternan entre 1 y 2 refrescos (tirones). "
+           "Adaptativo (FIFO Relaxed): como Activado, pero un fotograma tardío se muestra al instante con un corte en lugar de esperar otro refresco. "
+           "Más reciente (FIFO Latest Ready): como Activado, mostrando siempre el fotograma listo más nuevo."),
+    "fr": (("Désactivée (Immediate)", "Sans déchirure (Mailbox)", "Activée (FIFO)", "Adaptative (FIFO Relaxed)",
+            "La plus récente (FIFO Latest Ready)"),
+           "Comment chaque image arrive à l'écran. Désactivée (Immediate) : tout de suite, avec déchirure (tearing), le moins de latence. "
+           "Sans déchirure (Mailbox) : l'image la plus récente à chaque rafraîchissement, sans déchirure ni attente de l'écran. "
+           "Activée (FIFO) : une file, sans déchirure ; sous la fréquence de l'écran les images alternent entre 1 et 2 rafraîchissements (saccades). "
+           "Adaptative (FIFO Relaxed) : comme Activée, mais une image en retard s'affiche tout de suite avec une déchirure au lieu d'attendre un rafraîchissement de plus. "
+           "La plus récente (FIFO Latest Ready) : comme Activée, en montrant toujours l'image prête la plus récente."),
+    "de": (("Aus (Immediate)", "Ohne Tearing (Mailbox)", "An (FIFO)", "Adaptiv (FIFO Relaxed)",
+            "Neuestes (FIFO Latest Ready)"),
+           "Wie jedes Bild auf den Bildschirm kommt. Aus (Immediate): sofort, mit Tearing, die geringste Verzögerung. "
+           "Ohne Tearing (Mailbox): das neueste Bild bei jeder Bildwiederholung, ohne Tearing und ohne auf den Monitor zu warten. "
+           "An (FIFO): eine Warteschlange, ohne Tearing; unter der Bildrate des Monitors wechseln Bilder zwischen 1 und 2 Bildwiederholungen (Ruckler). "
+           "Adaptiv (FIFO Relaxed): wie An, aber ein verspätetes Bild erscheint sofort mit Tearing, statt eine weitere Bildwiederholung zu warten. "
+           "Neuestes (FIFO Latest Ready): wie An, zeigt immer das neueste fertige Bild."),
+    "it": (("Disattivato (Immediate)", "Senza tearing (Mailbox)", "Attivato (FIFO)", "Adattivo (FIFO Relaxed)",
+            "Più recente (FIFO Latest Ready)"),
+           "Come ogni fotogramma arriva sullo schermo. Disattivato (Immediate): subito, con tearing, il minor ritardo. "
+           "Senza tearing (Mailbox): il fotogramma più nuovo a ogni aggiornamento del monitor, senza tearing e senza attendere il monitor. "
+           "Attivato (FIFO): una coda, senza tearing; sotto la frequenza del monitor i fotogrammi alternano 1 e 2 aggiornamenti (scatti). "
+           "Adattivo (FIFO Relaxed): come Attivato, ma un fotogramma in ritardo appare subito con tearing invece di attendere un altro aggiornamento. "
+           "Più recente (FIFO Latest Ready): come Attivato, mostrando sempre il fotogramma pronto più nuovo."),
+    "pl": (("Wyłączona (Immediate)", "Bez rozrywania (Mailbox)", "Włączona (FIFO)", "Adaptacyjna (FIFO Relaxed)",
+            "Najnowsza (FIFO Latest Ready)"),
+           "Jak każda klatka trafia na ekran. Wyłączona (Immediate): od razu, z rozrywaniem obrazu (tearing), najmniejsze opóźnienie. "
+           "Bez rozrywania (Mailbox): najnowsza klatka przy każdym odświeżeniu monitora, bez rozrywania i bez czekania na monitor. "
+           "Włączona (FIFO): kolejka, bez rozrywania; poniżej częstotliwości monitora klatki trwają 1 lub 2 odświeżenia (przycinanie). "
+           "Adaptacyjna (FIFO Relaxed): jak Włączona, ale spóźniona klatka pojawia się od razu z rozrywaniem zamiast czekać na kolejne odświeżenie. "
+           "Najnowsza (FIFO Latest Ready): jak Włączona, zawsze pokazuje najnowszą gotową klatkę."),
+    "ru": (("Выкл. (Immediate)", "Без разрывов (Mailbox)", "Вкл. (FIFO)", "Адаптивная (FIFO Relaxed)",
+            "Новейший кадр (FIFO Latest Ready)"),
+           "Как каждый кадр попадает на экран. Выкл. (Immediate): сразу, с разрывами изображения, минимальная задержка. "
+           "Без разрывов (Mailbox): самый новый кадр при каждом обновлении монитора, без разрывов и без ожидания монитора. "
+           "Вкл. (FIFO): очередь, без разрывов; ниже частоты монитора кадры чередуются между 1 и 2 обновлениями (подтормаживания). "
+           "Адаптивная (FIFO Relaxed): как Вкл., но запоздавший кадр показывается сразу с разрывом, а не ждёт ещё одно обновление. "
+           "Новейший кадр (FIFO Latest Ready): как Вкл., всегда показывает самый новый готовый кадр."),
+    "ja": (("オフ（Immediate）", "ティアリングなし（Mailbox）", "オン（FIFO）", "アダプティブ（FIFO Relaxed）",
+            "最新フレーム（FIFO Latest Ready）"),
+           "各フレームの表示方法です。オフ（Immediate）：すぐに表示、ティアリングあり、遅延が最小。"
+           "ティアリングなし（Mailbox）：モニターの更新ごとに最新のフレームを表示、ティアリングなし、モニターを待ちません。"
+           "オン（FIFO）：キュー方式でティアリングなし。モニターのレートを下回ると1回と2回の更新が交互になります（カクつき）。"
+           "アダプティブ（FIFO Relaxed）：オンと同じですが、遅れたフレームはもう1回の更新を待たずにティアリング付きですぐ表示します。"
+           "最新フレーム（FIFO Latest Ready）：オンと同じで、常に完成した最新のフレームを表示します。"),
+}
+for _code, (_names, _info) in VSYNC_TEXT.items():
+    TEXTS[_code].update(dict(zip(VSYNC_MODES, _names)))
+# The game's post-processing effects (gow3.ini post_effects_off, a list of these names; also in the
+# game's Options > PC SETTINGS, live): the button that opens their window, its note, and the
+# effects' names in POST_EFFECTS order (src/runtime_post_effects.h).
+POST_EFFECTS = ("motion_blur", "depth_of_field", "bloom", "lens_flare", "light_shafts", "vignette",
+                "film_grain", "color_grading")
+POST_TEXT = {
+    "pt": ("Efeitos de pós-processamento...", "Marque os efeitos que o jogo deve desenhar. Também dá para mudar durante o jogo em Opções > CONFIGURAÇÕES DE PC, sem reiniciar.",
+           ("Desfoque de movimento", "Profundidade de campo", "Bloom (brilho em volta das luzes)", "Reflexo de lente do sol",
+            "Feixes de luz (raios de sol na tela)", "Vinheta (bordas escuras)", "Granulação de filme", "Correção de cor (LUT)")),
+    "en": ("Post-processing effects...", "Tick the effects the game should draw. They can also be changed in game in Options > PC SETTINGS, without restarting.",
+           ("Motion blur", "Depth of field", "Bloom (glow around lights)", "Sun lens flare",
+            "Light shafts (screen-space sun rays)", "Vignette (dark edges)", "Film grain", "Color grading (LUT)")),
+    "es": ("Efectos de posprocesado...", "Marca los efectos que el juego debe dibujar. También se pueden cambiar durante el juego en Opciones > AJUSTES DE PC, sin reiniciar.",
+           ("Desenfoque de movimiento", "Profundidad de campo", "Bloom (resplandor de las luces)", "Destello de lente del sol",
+            "Rayos de luz (rayos de sol en pantalla)", "Viñeta (bordes oscuros)", "Grano de película", "Corrección de color (LUT)")),
+    "fr": ("Effets de post-traitement...", "Cochez les effets que le jeu doit dessiner. Ils se changent aussi en jeu dans Options > PARAMÈTRES PC, sans redémarrer.",
+           ("Flou de mouvement", "Profondeur de champ", "Bloom (halo des lumières)", "Reflets d'objectif du soleil",
+            "Rayons de lumière (rayons du soleil à l'écran)", "Vignettage (bords sombres)", "Grain de pellicule", "Étalonnage des couleurs (LUT)")),
+    "de": ("Nachbearbeitungseffekte...", "Die Effekte ankreuzen, die das Spiel zeichnen soll. Sie lassen sich auch im Spiel unter Optionen > PC-EINSTELLUNGEN ändern, ohne Neustart.",
+           ("Bewegungsunschärfe", "Tiefenschärfe", "Bloom (Leuchten um Lichter)", "Linsenreflexe der Sonne",
+            "Lichtstrahlen (Sonnenstrahlen im Bild)", "Vignettierung (dunkle Ränder)", "Filmkorn", "Farbkorrektur (LUT)")),
+    "it": ("Effetti di post-elaborazione...", "Seleziona gli effetti che il gioco deve disegnare. Si possono cambiare anche in gioco in Opzioni > IMPOSTAZIONI PC, senza riavviare.",
+           ("Sfocatura di movimento", "Profondità di campo", "Bloom (alone delle luci)", "Riflessi dell'obiettivo del sole",
+            "Raggi di luce (raggi del sole sullo schermo)", "Vignettatura (bordi scuri)", "Grana della pellicola", "Correzione colore (LUT)")),
+    "pl": ("Efekty postprocessingu...", "Zaznacz efekty, które gra ma rysować. Można je też zmienić w grze w Opcje > USTAWIENIA PC, bez restartu.",
+           ("Rozmycie ruchu", "Głębia ostrości", "Bloom (poświata świateł)", "Odblaski obiektywu od słońca",
+            "Snopy światła (promienie słońca na ekranie)", "Winieta (ciemne brzegi)", "Ziarno filmowe", "Korekcja kolorów (LUT)")),
+    "ru": ("Эффекты постобработки...", "Отметьте эффекты, которые игра должна рисовать. Их можно менять и в игре: Параметры > НАСТРОЙКИ ПК, без перезапуска.",
+           ("Размытие в движении", "Глубина резкости", "Bloom (свечение вокруг источников)", "Блики объектива от солнца",
+            "Световые лучи (солнечные лучи на экране)", "Виньетка (тёмные края)", "Зернистость плёнки", "Цветокоррекция (LUT)")),
+    "ja": ("ポストプロセス効果...", "ゲームで描画する効果にチェックを入れます。ゲーム中も オプション > PC設定 で再起動なしに変更できます。",
+           ("モーションブラー", "被写界深度", "ブルーム（光のにじみ）", "太陽のレンズフレア",
+            "光の筋（画面上の太陽光線）", "ビネット（周辺減光）", "フィルムグレイン", "カラーグレーディング（LUT）")),
+}
+for _code, (_button, _note, _names) in POST_TEXT.items():
+    TEXTS[_code].update({"post_effects": _button, "post_note": _note})
+    TEXTS[_code].update({"post_" + _name: _text for _name, _text in zip(POST_EFFECTS, _names)})
+
+
+# The shadow and light options that are not the PS4's look or cost GPU time (29 Nov 2026): the PS4
+# Pro's shadows, the camera-ray volumetric light and the extra fire/lamp shadows, in a window of their
+# own like the post-processing effects; all off by default.
+LIGHT_OPTIONS = ("pro_shadows", "volumetric_rays", "extra_shadows")
+LIGHT_TEXT = {
+    "pt": ("Melhorias gráficas...", "Opções de sombras e iluminação além do visual do PS4. Todas pesam um pouco mais na GPU."),
+    "en": ("Graphics enhancements...", "Shadow and lighting options beyond the PS4's look. Each costs some GPU time."),
+    "es": ("Mejoras gráficas...", "Opciones de sombras e iluminación además del aspecto de PS4. Cada una cuesta algo de GPU."),
+    "fr": ("Améliorations graphiques...", "Options d'ombres et d'éclairage au-delà du rendu PS4. Chacune coûte un peu de GPU."),
+    "de": ("Grafikverbesserungen...", "Schatten- und Beleuchtungsoptionen über den PS4-Look hinaus. Jede kostet etwas GPU-Leistung."),
+    "it": ("Miglioramenti grafici...", "Opzioni di ombre e illuminazione oltre l'aspetto PS4. Ognuna costa un po' di GPU."),
+    "pl": ("Ulepszenia grafiki...", "Opcje cieni i oświetlenia poza wyglądem z PS4. Każda zużywa trochę GPU."),
+    "ru": ("Улучшения графики...", "Параметры теней и освещения сверх вида PS4. Каждый стоит немного нагрузки на GPU."),
+    "ja": ("グラフィック強化...", "PS4の見た目を超える影と照明のオプション。どれもGPU負荷が少し増えます。"),
+}
+for _code in TEXTS:
+    _button, _note = LIGHT_TEXT.get(_code, LIGHT_TEXT["en"])
+    TEXTS[_code].update({"light_options": _button, "light_note": _note})
+
+
+def post_effects_off(ini, switches):
+    """The effects switched off: gow3.ini's list, else (a file from before 26 Nov 2026) the motion
+    blur as the launcher's old switch had it (off by default)."""
+    if "post_effects_off" in ini:
+        return {name for name in ini["post_effects_off"].split(",") if name.strip() in POST_EFFECTS}
+    return set() if switches.get("motion_blur") else {"motion_blur"}
 # What each option of the main screen does, shown by its (i) icon (English for a missing text).
 INFO_TEXT = {
     "pt": {
@@ -1801,13 +2004,18 @@ INFO_TEXT = {
         "ambient_half": "Desenha as sombras suaves de contato (personagens, veículos, objetos) em meia resolução em vez de um quarto: o contorno claro onde pés e rodas tocam o chão fica com metade da largura. Custa um pouco de desempenho.",
         "quarter_depth": "Mistura essas sombras usando a profundidade do mesmo pixel em que foram calculadas, em vez da do pixel mais distante: menos contorno claro ou escuro na borda dos personagens. Sem custo perceptível.",
         "motion_blur": "Desfoque de movimento do jogo ao girar a câmera e em objetos rápidos.",
+        "post_effects": "Liga ou desliga cada efeito de pós-processamento do jogo: desfoque de movimento, profundidade de campo, bloom, reflexo de lente, feixes de luz, vinheta, granulação e correção de cor.",
+        "light_options": "Sombras do PS4 Pro, luz volumétrica por raios e sombras extras de fogo e lampiões. Todas desligadas por padrão.",
         "job_sleep": "As threads de trabalho do jogo dormem quando não há tarefa, em vez de ficarem girando: menos uso de CPU e calor, mesmo desempenho.",
         "profile": "Grava um perfil de desempenho para diagnóstico de problemas (cerca de 10% menos FPS). Deixe desligado para jogar.",
         "background_shaders": "Compila shaders novos em segundo plano: menos travadas, mas algum objeto pode aparecer um instante depois. Desligado: o jogo espera cada shader.",
         "pro_shadows": "Sombras do sol e das luzes em resolução maior, como no PS4 Pro: mais nítidas e um pouco mais pesadas.",
         "volumetric_rays": "Calcula a luz volumétrica do sol, da lua, dos holofotes e das lanternas por raios da câmera, em vez das linhas do jogo: sem degraus nos feixes, sem halo em volta dos personagens e sem retângulos nas aberturas. Não é o visual do PS4 e custa um pouco mais de GPU.",
+        "extra_shadows": "Molotovs, barris em chamas, lampiões de querosene e as luzes das bancadas de armas projetam sombras nos personagens e no cenário. Não é o visual do PS4 e pode pesar na GPU em cenas com várias dessas luzes. Também em Opções > PC SETTINGS no jogo.",
         "vram": "Para placas de vídeo de 2 ou 3 GB. Usa menos memória de vídeo: reservas menores, texturas antigas descartadas mais cedo e, quando a placa enche, dados vão para a memória do sistema em vez de fechar o jogo. Automático liga sozinho em placas de até 3 GB. Escolher 2-3 GB também desmarca as sombras do PS4 Pro. Combine com 1280x720 ou 1600x900 (ou um upscaler). Também carrega os shaders salvos só quando o jogo precisa deles, em vez de todos ao abrir: usa muito menos RAM.",
         "aniso": "Mantém as texturas nítidas em superfícies vistas de lado, como chão, estradas e paredes. Padrão do jogo: a filtragem do próprio jogo. 16x é a mais nítida e custa pouco de GPU na maioria das placas. Também dá para mudar durante o jogo em Opções > CONFIGURAÇÕES DE PC.",
+        "texture_quality": "Baixa para de carregar as versões em alta resolução das texturas: superfícies mais borradas, cerca de 200 MB a menos de memória de vídeo e menos leitura do disco. Ajuda placas de 2 GB e discos lentos; não é ligada sozinha pelo modo de memória de vídeo. Também dá para mudar durante o jogo em Opções > CONFIGURAÇÕES DE PC.",
+        "detail_distance": "Até que distância objetos e personagens mantêm os modelos detalhados, em vez de trocar por versões mais simples. 100%: a distância do próprio jogo. Mais alto deixa o cenário distante mais detalhado e custa algum FPS. Também dá para mudar durante o jogo em Opções > CONFIGURAÇÕES DE PC.",
     },
     "en": {
         "upscaler": "Draws the scene smaller and scales it to the screen (FSR 3, DLSS on NVIDIA RTX cards, XeSS, or TAA). Off: native size.",
@@ -1816,13 +2024,18 @@ INFO_TEXT = {
         "ambient_half": "Draws the soft contact shadows (characters, vehicles, props) at half resolution instead of a quarter: the light outline where feet and wheels touch the ground is half as wide. Costs some performance.",
         "quarter_depth": "Blends those shadows with the depth of the pixel they were computed at instead of the farthest one: less light or dark outline along characters' edges. No noticeable cost.",
         "motion_blur": "The game's motion blur when turning the camera and on fast objects.",
+        "post_effects": "Turns each of the game's post-processing effects on or off: motion blur, depth of field, bloom, lens flare, light shafts, vignette, film grain and color grading.",
+        "light_options": "The PS4 Pro's shadows, ray-traced volumetric light and extra shadows from fire and lamps. All off by default.",
         "job_sleep": "The game's worker threads sleep when they have nothing to do instead of spinning: less CPU use and heat, same performance.",
         "profile": "Records a performance profile to diagnose problems (about 10% fewer FPS). Keep it off to play.",
         "background_shaders": "Compiles new shaders in the background: fewer stutters, but an object may appear a moment late. Off: the game waits for each shader.",
         "pro_shadows": "Sun and light shadows at a higher resolution, as on a PS4 Pro: sharper and a little heavier.",
         "volumetric_rays": "Computes the sun's, moon's, spotlights' and flashlights' volumetric light from camera rays instead of the game's lines: no steps in the beams, no halo around characters and no boxes at openings. Not the PS4's look, and it costs a little more GPU time.",
+        "extra_shadows": "Molotovs, burning barrels, kerosene lanterns and workbench lamps cast shadows on characters and the scene. Not the PS4's look, and it can cost GPU time in scenes with several of these lights. Also in Options > PC SETTINGS in the game.",
         "vram": "For 2 or 3 GB graphics cards. Uses less video memory: smaller reserves, old textures dropped sooner and, when the card is full, data goes to system memory instead of closing the game. Automatic turns it on by itself on cards of up to 3 GB. Choosing 2-3 GB also unticks PS4 Pro shadows. Pair it with 1280x720 or 1600x900 (or an upscaler). It also loads saved shaders only when the game needs them instead of all of them at start: much less RAM.",
         "aniso": "Keeps textures sharp on surfaces seen at an angle, such as floors, roads and walls. Off: the game's own filtering. 16x is the sharpest and costs little GPU time on most cards. It can also be changed during play in Options > PC SETTINGS.",
+        "texture_quality": "Low stops loading the textures' high-resolution versions: blurrier surfaces, about 200 MB less video memory and less disk reading. It helps 2 GB cards and slow disks; the video memory mode does not turn it on by itself. It can also be changed during play in Options > PC SETTINGS.",
+        "detail_distance": "How far away objects and characters keep their detailed models instead of switching to simpler ones. 100%: the game's own distance. Higher makes distant scenery more detailed and costs some FPS. It can also be changed during play in Options > PC SETTINGS.",
     },
     "es": {
         "upscaler": "Dibuja la escena más pequeña y la amplía a la pantalla (FSR 3, DLSS en tarjetas NVIDIA RTX, XeSS o TAA). Desactivado: tamaño nativo.",
@@ -1831,13 +2044,17 @@ INFO_TEXT = {
         "ambient_half": "Dibuja las sombras suaves de contacto (personajes, vehículos, objetos) a media resolución en lugar de un cuarto: el contorno claro donde los pies y las ruedas tocan el suelo es la mitad de ancho. Cuesta algo de rendimiento.",
         "quarter_depth": "Mezcla esas sombras con la profundidad del píxel en que se calcularon en lugar de la del más lejano: menos contorno claro u oscuro en el borde de los personajes. Sin coste apreciable.",
         "motion_blur": "El desenfoque de movimiento del juego al girar la cámara y en objetos rápidos.",
+        "light_options": "Sombras del PS4 Pro, luz volumétrica por rayos de cámara y sombras extra de fuego y lámparas. Todas desactivadas por defecto.",
         "job_sleep": "Los hilos de trabajo del juego duermen cuando no tienen tareas en lugar de girar en vacío: menos uso de CPU y calor, mismo rendimiento.",
         "profile": "Graba un perfil de rendimiento para diagnosticar problemas (alrededor de un 10% menos de FPS). Déjalo desactivado para jugar.",
         "background_shaders": "Compila los shaders nuevos en segundo plano: menos tirones, pero un objeto puede aparecer un instante después. Desactivado: el juego espera cada shader.",
         "pro_shadows": "Sombras del sol y de las luces a mayor resolución, como en PS4 Pro: más nítidas y algo más exigentes.",
         "volumetric_rays": "Calcula la luz volumétrica del sol, la luna, los focos y las linternas con rayos de cámara en lugar de las líneas del juego: sin escalones en los haces, sin halo alrededor de los personajes ni rectángulos en las aberturas. No es el aspecto de PS4 y cuesta algo más de GPU.",
+        "extra_shadows": "Los cócteles molotov, barriles en llamas, lámparas de queroseno y las luces de las mesas de trabajo proyectan sombras sobre los personajes y el escenario. No es el aspecto de PS4 y puede costar GPU en escenas con varias de estas luces. También en Opciones > PC SETTINGS en el juego.",
         "vram": "Para tarjetas gráficas de 2 o 3 GB. Usa menos memoria de vídeo: reservas más pequeñas, texturas viejas descartadas antes y, cuando la tarjeta se llena, los datos van a la memoria del sistema en lugar de cerrar el juego. Automático lo activa solo en tarjetas de hasta 3 GB. Elegir 2-3 GB también desmarca las sombras de PS4 Pro. Combínalo con 1280x720 o 1600x900 (o un upscaler). También carga los shaders guardados solo cuando el juego los necesita, en lugar de todos al iniciar: mucha menos RAM.",
         "aniso": "Mantiene nítidas las texturas en superficies vistas en ángulo, como suelos, carreteras y paredes. Desactivado: el filtrado propio del juego. 16x es la más nítida y consume poca GPU en la mayoría de las tarjetas. También se puede cambiar durante la partida en Opciones > AJUSTES DE PC.",
+        "texture_quality": "Baja deja de cargar las versiones de alta resolución de las texturas: superficies más borrosas, unos 200 MB menos de memoria de vídeo y menos lectura del disco. Ayuda a tarjetas de 2 GB y discos lentos; el modo de memoria de vídeo no lo activa por sí solo. También se puede cambiar durante la partida en Opciones > AJUSTES DE PC.",
+        "detail_distance": "Hasta qué distancia mantienen los objetos y personajes sus modelos detallados en lugar de cambiar a versiones más simples. 100%: la distancia del propio juego. Más alto hace el escenario lejano más detallado y cuesta algo de FPS. También se puede cambiar durante la partida en Opciones > AJUSTES DE PC.",
     },
     "fr": {
         "upscaler": "Dessine la scène plus petite puis l'agrandit à l'écran (FSR 3, DLSS sur les cartes NVIDIA RTX, XeSS ou TAA). Désactivé : taille native.",
@@ -1846,13 +2063,17 @@ INFO_TEXT = {
         "ambient_half": "Dessine les ombres de contact douces (personnages, véhicules, objets) en demi-résolution au lieu d'un quart : le contour clair là où les pieds et les roues touchent le sol est deux fois moins large. Coûte un peu de performances.",
         "quarter_depth": "Mélange ces ombres avec la profondeur du pixel où elles ont été calculées au lieu du plus éloigné : moins de contour clair ou sombre au bord des personnages. Sans coût notable.",
         "motion_blur": "Le flou de mouvement du jeu en tournant la caméra et sur les objets rapides.",
+        "light_options": "Ombres de la PS4 Pro, lumière volumétrique par rayons de caméra et ombres supplémentaires du feu et des lampes. Toutes désactivées par défaut.",
         "job_sleep": "Les threads de travail du jeu dorment quand ils n'ont rien à faire au lieu de tourner à vide : moins de CPU et de chaleur, mêmes performances.",
         "profile": "Enregistre un profil de performances pour diagnostiquer un problème (environ 10 % de FPS en moins). Laissez-le désactivé pour jouer.",
         "background_shaders": "Compile les nouveaux shaders en arrière-plan : moins de saccades, mais un objet peut apparaître un instant plus tard. Désactivé : le jeu attend chaque shader.",
         "pro_shadows": "Ombres du soleil et des lumières en plus haute résolution, comme sur PS4 Pro : plus nettes et un peu plus gourmandes.",
         "volumetric_rays": "Calcule la lumière volumétrique du soleil, de la lune, des projecteurs et des lampes torches par des rayons de caméra au lieu des lignes du jeu : sans paliers dans les rayons, sans halo autour des personnages ni rectangles aux ouvertures. Ce n'est pas le rendu PS4 et cela coûte un peu plus de GPU.",
+        "extra_shadows": "Les cocktails Molotov, les barils en feu, les lanternes à kérosène et les lampes d'établi projettent des ombres sur les personnages et le décor. Ce n'est pas le rendu PS4 et cela peut coûter du temps GPU dans les scènes avec plusieurs de ces lumières. Aussi dans Options > PC SETTINGS dans le jeu.",
         "vram": "Pour les cartes graphiques de 2 ou 3 Go. Utilise moins de mémoire vidéo : réserves plus petites, anciennes textures libérées plus tôt et, quand la carte est pleine, les données vont en mémoire système au lieu de fermer le jeu. Automatique l'active tout seul sur les cartes jusqu'à 3 Go. Choisir 2-3 Go décoche aussi les ombres PS4 Pro. À combiner avec 1280x720 ou 1600x900 (ou un upscaler). Il charge aussi les shaders enregistrés seulement quand le jeu en a besoin, au lieu de tous au démarrage : beaucoup moins de RAM.",
         "aniso": "Garde les textures nettes sur les surfaces vues en biais, comme les sols, les routes et les murs. Désactivé : le filtrage du jeu. 16x est la plus nette et coûte peu de GPU sur la plupart des cartes. Modifiable aussi en jeu dans Options > PARAMÈTRES PC.",
+        "texture_quality": "Basse arrête de charger les versions haute résolution des textures : surfaces plus floues, environ 200 Mo de mémoire vidéo en moins et moins de lectures du disque. Aide les cartes de 2 Go et les disques lents ; le mode mémoire vidéo ne l'active pas tout seul. Modifiable aussi en jeu dans Options > PARAMÈTRES PC.",
+        "detail_distance": "Jusqu'à quelle distance les objets et personnages gardent leurs modèles détaillés au lieu de passer à des versions plus simples. 100 % : la distance du jeu. Plus haut rend le décor lointain plus détaillé et coûte un peu de FPS. Modifiable aussi en jeu dans Options > PARAMÈTRES PC.",
     },
     "de": {
         "upscaler": "Zeichnet die Szene kleiner und skaliert sie auf den Bildschirm (FSR 3, DLSS auf NVIDIA-RTX-Karten, XeSS oder TAA). Aus: native Größe.",
@@ -1861,13 +2082,17 @@ INFO_TEXT = {
         "ambient_half": "Zeichnet die weichen Kontaktschatten (Figuren, Fahrzeuge, Objekte) in halber statt viertel Auflösung: Der helle Rand, wo Füße und Räder den Boden berühren, ist halb so breit. Kostet etwas Leistung.",
         "quarter_depth": "Mischt diese Schatten mit der Tiefe des Pixels, an dem sie berechnet wurden, statt mit der des entferntesten: weniger heller oder dunkler Rand an den Kanten der Figuren. Ohne spürbare Kosten.",
         "motion_blur": "Die Bewegungsunschärfe des Spiels beim Drehen der Kamera und bei schnellen Objekten.",
+        "light_options": "Schatten der PS4 Pro, volumetrisches Licht per Kamerastrahlen und zusätzliche Schatten von Feuer und Lampen. Alle standardmäßig aus.",
         "job_sleep": "Die Arbeits-Threads des Spiels schlafen, wenn sie nichts zu tun haben, statt zu kreisen: weniger CPU-Last und Wärme, gleiche Leistung.",
         "profile": "Zeichnet ein Leistungsprofil zur Fehlersuche auf (etwa 10 % weniger FPS). Zum Spielen ausgeschaltet lassen.",
         "background_shaders": "Kompiliert neue Shader im Hintergrund: weniger Ruckler, aber ein Objekt kann einen Moment später erscheinen. Aus: Das Spiel wartet auf jeden Shader.",
         "pro_shadows": "Sonnen- und Lichtschatten in höherer Auflösung wie auf der PS4 Pro: schärfer und etwas anspruchsvoller.",
         "volumetric_rays": "Berechnet das volumetrische Licht von Sonne, Mond, Scheinwerfern und Taschenlampen mit Kamerastrahlen statt mit den Linien des Spiels: keine Stufen in den Strahlen, kein Halo um Figuren, keine Rechtecke an Öffnungen. Nicht der PS4-Look und etwas mehr GPU-Last.",
+        "extra_shadows": "Molotow-Cocktails, brennende Fässer, Kerosinlaternen und Werkbankleuchten werfen Schatten auf Figuren und Szenerie. Nicht der PS4-Look, und in Szenen mit mehreren dieser Lichter kann es etwas mehr GPU-Last kosten. Auch in Optionen > PC SETTINGS im Spiel.",
         "vram": "Für Grafikkarten mit 2 oder 3 GB. Verbraucht weniger Videospeicher: kleinere Reserven, alte Texturen werden früher verworfen, und wenn die Karte voll ist, landen Daten im Systemspeicher, statt das Spiel zu beenden. Automatisch schaltet ihn bei Karten bis 3 GB selbst ein. 2-3 GB entfernt auch das Häkchen bei den PS4-Pro-Schatten. Am besten mit 1280x720 oder 1600x900 (oder einem Upscaler). Gespeicherte Shader werden außerdem erst geladen, wenn das Spiel sie braucht, statt alle beim Start: viel weniger RAM.",
         "aniso": "Hält Texturen auf schräg gesehenen Flächen scharf, etwa auf Böden, Straßen und Wänden. Aus: die eigene Filterung des Spiels. 16x ist am schärfsten und kostet auf den meisten Karten wenig GPU-Leistung. Auch während des Spiels änderbar unter Optionen > PC-EINSTELLUNGEN.",
+        "texture_quality": "Niedrig lädt die hochauflösenden Texturen nicht mehr: unschärfere Oberflächen, etwa 200 MB weniger Videospeicher und weniger Festplattenzugriffe. Hilft bei 2-GB-Karten und langsamen Festplatten; der Videospeicher-Modus schaltet sie nicht von selbst ein. Auch während des Spiels änderbar unter Optionen > PC-EINSTELLUNGEN.",
+        "detail_distance": "Bis zu welcher Entfernung Objekte und Figuren ihre detaillierten Modelle behalten, statt auf einfachere umzuschalten. 100 %: die Distanz des Spiels. Höher macht die entfernte Umgebung detaillierter und kostet etwas FPS. Auch während des Spiels änderbar unter Optionen > PC-EINSTELLUNGEN.",
     },
     "it": {
         "upscaler": "Disegna la scena più piccola e la ingrandisce sullo schermo (FSR 3, DLSS sulle schede NVIDIA RTX, XeSS o TAA). Disattivato: dimensione nativa.",
@@ -1876,13 +2101,17 @@ INFO_TEXT = {
         "ambient_half": "Disegna le ombre di contatto morbide (personaggi, veicoli, oggetti) a metà risoluzione invece che a un quarto: il contorno chiaro dove piedi e ruote toccano il suolo è largo la metà. Costa un po' di prestazioni.",
         "quarter_depth": "Fonde queste ombre con la profondità del pixel in cui sono state calcolate invece che con quella del più lontano: meno contorno chiaro o scuro ai bordi dei personaggi. Nessun costo percepibile.",
         "motion_blur": "Il motion blur del gioco quando si ruota la telecamera e sugli oggetti veloci.",
+        "light_options": "Ombre della PS4 Pro, luce volumetrica a raggi dalla telecamera e ombre extra da fuoco e lampade. Tutte disattivate di default.",
         "job_sleep": "I thread di lavoro del gioco dormono quando non hanno nulla da fare invece di girare a vuoto: meno uso della CPU e calore, stesse prestazioni.",
         "profile": "Registra un profilo delle prestazioni per diagnosticare problemi (circa il 10% di FPS in meno). Lascialo disattivato per giocare.",
         "background_shaders": "Compila i nuovi shader in background: meno scatti, ma un oggetto può comparire un istante dopo. Disattivato: il gioco attende ogni shader.",
         "pro_shadows": "Ombre del sole e delle luci a risoluzione più alta, come su PS4 Pro: più nitide e un po' più pesanti.",
         "volumetric_rays": "Calcola la luce volumetrica di sole, luna, fari e torce con raggi dalla telecamera invece che con le linee del gioco: niente gradini nei fasci, niente alone attorno ai personaggi né rettangoli nelle aperture. Non è l'aspetto PS4 e costa un po' più di GPU.",
+        "extra_shadows": "Molotov, barili in fiamme, lanterne a cherosene e lampade da banco proiettano ombre su personaggi e scenario. Non è l'aspetto PS4 e in scene con più di queste luci può costare più GPU. Anche in Opzioni > PC SETTINGS nel gioco.",
         "vram": "Per schede video da 2 o 3 GB. Usa meno memoria video: riserve più piccole, texture vecchie scartate prima e, quando la scheda è piena, i dati vanno nella memoria di sistema invece di chiudere il gioco. Automatico la attiva da solo sulle schede fino a 3 GB. Scegliere 2-3 GB toglie anche la spunta alle ombre PS4 Pro. Abbinala a 1280x720 o 1600x900 (o a un upscaler). Carica inoltre gli shader salvati solo quando servono al gioco, invece di tutti all'avvio: molta meno RAM.",
         "aniso": "Mantiene nitide le texture su superfici viste di sbieco, come pavimenti, strade e muri. Disattivato: il filtraggio del gioco. 16x è la più nitida e costa poca GPU sulla maggior parte delle schede. Si può cambiare anche durante il gioco in Opzioni > IMPOSTAZIONI PC.",
+        "texture_quality": "Bassa smette di caricare le versioni ad alta risoluzione delle texture: superfici più sfocate, circa 200 MB in meno di memoria video e meno letture dal disco. Aiuta le schede da 2 GB e i dischi lenti; la modalità memoria video non la attiva da sola. Si può cambiare anche durante il gioco in Opzioni > IMPOSTAZIONI PC.",
+        "detail_distance": "Fino a che distanza oggetti e personaggi mantengono i modelli dettagliati invece di passare a versioni più semplici. 100%: la distanza del gioco. Valori più alti rendono l'ambientazione lontana più dettagliata e costano un po' di FPS. Si può cambiare anche durante il gioco in Opzioni > IMPOSTAZIONI PC.",
     },
     "pl": {
         "upscaler": "Rysuje scenę w mniejszym rozmiarze i skaluje ją do ekranu (FSR 3, DLSS na kartach NVIDIA RTX, XeSS lub TAA). Wyłączone: rozmiar natywny.",
@@ -1891,13 +2120,17 @@ INFO_TEXT = {
         "ambient_half": "Rysuje miękkie cienie kontaktowe (postacie, pojazdy, obiekty) w połowie rozdzielczości zamiast w ćwierci: jasna obwódka tam, gdzie stopy i koła dotykają podłoża, jest o połowę węższa. Kosztuje trochę wydajności.",
         "quarter_depth": "Miesza te cienie z głębią piksela, w którym zostały obliczone, zamiast najdalszego: mniej jasnych lub ciemnych obwódek na krawędziach postaci. Bez zauważalnego kosztu.",
         "motion_blur": "Rozmycie ruchu w grze przy obracaniu kamery i przy szybkich obiektach.",
+        "light_options": "Cienie z PS4 Pro, wolumetryczne światło promieniami z kamery i dodatkowe cienie od ognia i lamp. Wszystko wyłączone domyślnie.",
         "job_sleep": "Wątki robocze gry usypiają, gdy nie mają zadań, zamiast kręcić się w pętli: mniejsze użycie CPU i mniej ciepła, ta sama wydajność.",
         "profile": "Zapisuje profil wydajności do diagnozowania problemów (około 10% mniej FPS). Do gry zostaw wyłączone.",
         "background_shaders": "Kompiluje nowe shadery w tle: mniej przycięć, ale obiekt może pojawić się chwilę później. Wyłączone: gra czeka na każdy shader.",
         "pro_shadows": "Cienie od słońca i świateł w wyższej rozdzielczości, jak na PS4 Pro: ostrzejsze i nieco bardziej wymagające.",
         "volumetric_rays": "Liczy światło wolumetryczne słońca, księżyca, reflektorów i latarek promieniami z kamery zamiast liniami gry: bez schodków w snopach, bez poświaty wokół postaci i prostokątów w otworach. To nie wygląd z PS4 i kosztuje trochę więcej GPU.",
+        "extra_shadows": "Koktajle Mołotowa, płonące beczki, lampy naftowe i lampy warsztatowe rzucają cienie na postacie i scenerię. To nie wygląd z PS4, a w scenach z kilkoma takimi światłami może kosztować więcej GPU. Także w Opcje > PC SETTINGS w grze.",
         "vram": "Dla kart graficznych z 2 lub 3 GB. Zużywa mniej pamięci wideo: mniejsze rezerwy, stare tekstury zwalniane wcześniej, a gdy karta jest pełna, dane trafiają do pamięci systemowej zamiast zamykać grę. Automatycznie włącza się sam na kartach do 3 GB. Wybór 2-3 GB odznacza też cienie z PS4 Pro. Łącz z 1280x720 lub 1600x900 (albo upscalerem). Wczytuje też zapisane shadery dopiero, gdy gra ich potrzebuje, zamiast wszystkich przy starcie: dużo mniej RAM.",
         "aniso": "Utrzymuje ostre tekstury na powierzchniach widzianych pod kątem, np. podłogach, drogach i ścianach. Wyłączone: własne filtrowanie gry. 16x jest najostrzejsze i zużywa mało GPU na większości kart. Można to zmienić także w trakcie gry w Opcje > USTAWIENIA PC.",
+        "texture_quality": "Niska przestaje wczytywać wersje tekstur w wysokiej rozdzielczości: bardziej rozmyte powierzchnie, około 200 MB mniej pamięci wideo i mniej odczytów z dysku. Pomaga kartom 2 GB i wolnym dyskom; tryb pamięci wideo sam jej nie włącza. Można to zmienić także w trakcie gry w Opcje > USTAWIENIA PC.",
+        "detail_distance": "Jak daleko obiekty i postacie zachowują szczegółowe modele zamiast przełączać się na prostsze. 100%: odległość samej gry. Wyższa wartość sprawia, że odległa sceneria jest bardziej szczegółowa, ale kosztuje trochę FPS. Można to zmienić także w trakcie gry w Opcje > USTAWIENIA PC.",
     },
     "ru": {
         "upscaler": "Рисует сцену в меньшем размере и масштабирует её до экрана (FSR 3, DLSS на картах NVIDIA RTX, XeSS или TAA). Выкл.: родной размер.",
@@ -1906,13 +2139,17 @@ INFO_TEXT = {
         "ambient_half": "Рисует мягкие контактные тени (персонажи, транспорт, предметы) в половинном разрешении вместо четвертного: светлый ореол там, где ноги и колёса касаются земли, становится вдвое уже. Немного снижает производительность.",
         "quarter_depth": "Смешивает эти тени по глубине того пикселя, в котором они вычислены, а не самого дальнего: меньше светлых и тёмных ореолов по краям персонажей. Без заметной нагрузки.",
         "motion_blur": "Размытие движения в игре при повороте камеры и на быстрых объектах.",
+        "light_options": "Тени PS4 Pro, объёмный свет лучами из камеры и дополнительные тени от огня и ламп. Все выключены по умолчанию.",
         "job_sleep": "Рабочие потоки игры засыпают, когда им нечего делать, вместо холостого вращения: меньше нагрузка на CPU и нагрев, та же производительность.",
         "profile": "Записывает профиль производительности для поиска проблем (примерно на 10% меньше FPS). Для игры оставьте выключенным.",
         "background_shaders": "Компилирует новые шейдеры в фоне: меньше подтормаживаний, но объект может появиться с небольшой задержкой. Выкл.: игра ждёт каждый шейдер.",
         "pro_shadows": "Тени от солнца и источников света в более высоком разрешении, как на PS4 Pro: чётче и немного тяжелее.",
         "volumetric_rays": "Считает объёмный свет солнца, луны, прожекторов и фонарей лучами из камеры вместо линий игры: без ступенек в лучах, без ореола вокруг персонажей и прямоугольников в проёмах. Это не вид PS4, и нагрузка на GPU немного выше.",
+        "extra_shadows": "Коктейли Молотова, горящие бочки, керосиновые фонари и лампы на верстаках отбрасывают тени на персонажей и окружение. Это не вид PS4, и в сценах с несколькими такими источниками нагрузка на GPU может быть выше. Также в Настройки > PC SETTINGS в игре.",
         "vram": "Для видеокарт с 2 или 3 ГБ. Расходует меньше видеопамяти: меньшие резервы, старые текстуры выгружаются раньше, а когда память карты заполнена, данные уходят в системную память вместо закрытия игры. «Автоматически» включает режим сам на картах до 3 ГБ. Выбор 2-3 ГБ также снимает флажок теней PS4 Pro. Сочетайте с 1280x720 или 1600x900 (или с апскейлером). Также загружает сохранённые шейдеры только когда они нужны игре, а не все при запуске: намного меньше ОЗУ.",
         "aniso": "Делает текстуры четкими на поверхностях, которые видны под углом, например на полу, дорогах и стенах. Выкл.: фильтрация самой игры. 16x — самая четкая, и на большинстве видеокарт почти не нагружает GPU. Можно изменить и во время игры: Настройки > НАСТРОЙКИ ПК.",
+        "texture_quality": "«Низкое» перестаёт загружать высококачественные версии текстур: поверхности становятся размытее, видеопамяти на около 200 МБ меньше и меньше обращений к диску. Помогает картам с 2 ГБ и медленным дискам; режим видеопамяти сам его не включает. Можно изменить и во время игры: Настройки > НАСТРОЙКИ ПК.",
+        "detail_distance": "На каком расстоянии объекты и персонажи сохраняют детальные модели, а не переключаются на более простые. 100%: расстояние самой игры. Выше — дальний план детальнее, но немного снижает FPS. Можно изменить и во время игры: Настройки > НАСТРОЙКИ ПК.",
     },
     "ja": {
         "upscaler": "シーンを小さく描画して画面サイズに拡大します（FSR 3、NVIDIA RTXカードのDLSS、XeSS、またはTAA）。オフ：ネイティブサイズ。",
@@ -1921,15 +2158,21 @@ INFO_TEXT = {
         "ambient_half": "やわらかい接地影（キャラクター、車両、オブジェクト）を4分の1ではなく半分の解像度で描画します：足や車輪が地面に触れる部分の明るい輪郭の幅が半分になります。少し負荷が増えます。",
         "quarter_depth": "これらの影を、最も遠いピクセルではなく計算に使ったピクセルの深度で合成します：キャラクターの縁の明るい・暗い輪郭が減ります。負荷はほとんどありません。",
         "motion_blur": "カメラを回したときや速い物体に付くゲームのモーションブラー。",
+        "light_options": "PS4 Proの影、カメラレイによるボリュームライト、火や照明による追加の影。すべてデフォルトでオフです。",
         "job_sleep": "ゲームのワーカースレッドが仕事のないときに空回りせず休止します：CPU使用率と発熱が減り、性能は変わりません。",
         "profile": "問題の診断用にパフォーマンスプロファイルを記録します（FPSが約10%低下）。プレイするときはオフにしてください。",
         "background_shaders": "新しいシェーダーをバックグラウンドでコンパイルします：カクつきは減りますが、オブジェクトの表示が少し遅れることがあります。オフ：ゲームが各シェーダーを待ちます。",
         "pro_shadows": "太陽や照明の影をPS4 Proと同じく高い解像度で描画します：よりシャープになり、少し重くなります。",
         "volumetric_rays": "太陽・月・投光器・懐中電灯のボリュームライトを、ゲームのラインではなくカメラからのレイで計算します：光の筋の段差、キャラクターの周りのハロー、開口部の四角形がなくなります。PS4の見た目とは異なり、GPU負荷が少し増えます。",
+        "extra_shadows": "火炎瓶、燃えるドラム缶、灯油ランプ、作業台のライトがキャラクターと背景に影を落とします。PS4の見た目とは異なり、これらの光が複数ある場面ではGPU負荷が増えることがあります。ゲーム内のオプション > PC SETTINGSにもあります。",
         "vram": "2〜3 GBのグラフィックカード向けです。ビデオメモリの使用量を減らします：予約領域を小さくし、古いテクスチャを早めに解放し、カードがいっぱいになったらゲームを終了せずにデータをシステムメモリに置きます。「自動」は3 GB以下のカードで自動的にオンになります。2〜3 GBを選ぶとPS4 Proの影のチェックも外れます。1280x720か1600x900（またはアップスケーラー）と組み合わせてください。また、保存済みのシェーダーを起動時にすべてではなく、ゲームが必要としたときに読み込みます：RAMの使用量が大きく減ります。",
         "aniso": "床や道路、壁など斜めから見える面のテクスチャを鮮明に保ちます。オフ：ゲーム自身のフィルタリング。16xが最も鮮明で、多くのグラフィックカードでGPUへの負荷はわずかです。プレイ中も「オプション > PC設定」から変更できます。",
+        "texture_quality": "「低」は高解像度版のテクスチャの読み込みをやめます：表面はぼやけ、ビデオメモリが約200 MB減り、ディスクの読み込みも減ります。2 GBのカードや遅いディスクに役立ちます。ビデオメモリモードでは自動的にオンになりません。プレイ中も「オプション > PC設定」から変更できます。",
+        "detail_distance": "オブジェクトやキャラクターが、簡略版に切り替わらずに詳細なモデルを保つ距離です。100%：ゲーム標準の距離。上げると遠景がより詳細になり、FPSが少し下がります。プレイ中も「オプション > PC設定」から変更できます。",
     },
 }
+for _code, (_names, _info) in VSYNC_TEXT.items():
+    INFO_TEXT[_code]["vsync"] = _info
 # The PS4 system language the game sees (system_language in tlou.ini; tools/probe_tlou.py passes it
 # as GOW3_LANGUAGE). The game starts in it and offers Korean and Chinese only with it (issue #156).
 # {id: name}, in the game's own language names; English (US) is the default.
@@ -2056,121 +2299,35 @@ def merged_with_base_executable(game):
         return False
 
 
-# The update folder (Folders window, and the warning on PLAY when the game would run without update 1.11).
-# Errors take the values shown: {} = a version, or the update's and the game's title ids.
-UPDATE_FOLDER_KEYS = ("update_folder update_no_files update_is_game update_not_update update_other_game update_version "
-               "update_none update_missing update_chosen_bad update_play_anyway").split()
-UPDATE_FOLDER_TEXT = {
-    "pt": ["Atualização 1.11",
-           "Esta pasta não tem eboot.bin e sce_sys\\param.sfo (nem numa pasta uroot dentro dela)",
-           "Esta é a pasta do próprio jogo: escolha a da atualização",
-           "Esta pasta tem um jogo, não uma atualização",
-           "Esta atualização é de {}, e o jogo é {}: use a atualização da mesma região",
-           "Esta atualização é a versão {}, e o port precisa da 1.11",
-           "Nenhuma atualização encontrada: o jogo não inicia sem a 1.11",
-           "A atualização 1.11 não foi encontrada.\n\nO port só roda o executável da versão 1.11: sem ela o jogo "
-           "para durante o início. Escolha a pasta da atualização em Pastas, ou coloque-a ao lado do jogo com o "
-           "nome {}-patch.",
-           "A pasta da atualização não serve: {}.",
-           "Jogar mesmo assim? (Não abre a janela Pastas.)"],
-    "en": ["Update 1.11",
-           "This folder has no eboot.bin and sce_sys\\param.sfo (nor a uroot folder inside with them)",
-           "This is the game folder itself: choose the update's",
-           "This folder holds a game, not an update",
-           "This update is for {}, and the game is {}: use the update of the same region",
-           "This update is version {}, and the port needs 1.11",
-           "No update found: the game does not start without 1.11",
-           "Update 1.11 was not found.\n\nThe port only runs version 1.11's executable: without it the game stops "
-           "during start. Choose the update's folder in Folders, or put it next to the game named {}-patch.",
-           "The update folder can't be used: {}.",
-           "Play anyway? (No opens the Folders window.)"],
-    "es": ["Actualización 1.11",
-           "Esta carpeta no tiene eboot.bin ni sce_sys\\param.sfo (ni una carpeta uroot dentro con ellos)",
-           "Esta es la carpeta del propio juego: elige la de la actualización",
-           "Esta carpeta tiene un juego, no una actualización",
-           "Esta actualización es de {}, y el juego es {}: usa la actualización de la misma región",
-           "Esta actualización es la versión {}, y el port necesita la 1.11",
-           "No se encontró ninguna actualización: el juego no inicia sin la 1.11",
-           "No se encontró la actualización 1.11.\n\nEl port solo ejecuta el ejecutable de la versión 1.11: sin "
-           "ella el juego se detiene al iniciar. Elige la carpeta de la actualización en Carpetas, o ponla junto "
-           "al juego con el nombre {}-patch.",
-           "La carpeta de la actualización no sirve: {}.",
-           "¿Jugar de todos modos? (No abre la ventana Carpetas.)"],
-    "fr": ["Mise à jour 1.11",
-           "Ce dossier n'a pas d'eboot.bin ni de sce_sys\\param.sfo (ni de dossier uroot qui les contienne)",
-           "C'est le dossier du jeu lui-même : choisissez celui de la mise à jour",
-           "Ce dossier contient un jeu, pas une mise à jour",
-           "Cette mise à jour est pour {}, et le jeu est {} : utilisez la mise à jour de la même région",
-           "Cette mise à jour est la version {}, et le port a besoin de la 1.11",
-           "Aucune mise à jour trouvée : le jeu ne démarre pas sans la 1.11",
-           "La mise à jour 1.11 est introuvable.\n\nLe port n'exécute que l'exécutable de la version 1.11 : sans "
-           "elle, le jeu s'arrête au démarrage. Choisissez le dossier de la mise à jour dans Dossiers, ou placez-le "
-           "à côté du jeu sous le nom {}-patch.",
-           "Le dossier de la mise à jour ne convient pas : {}.",
-           "Jouer quand même ? (Non ouvre la fenêtre Dossiers.)"],
-    "de": ["Update 1.11",
-           "Dieser Ordner hat keine eboot.bin und sce_sys\\param.sfo (auch keinen uroot-Ordner damit)",
-           "Das ist der Spielordner selbst: Wähle den des Updates",
-           "Dieser Ordner enthält ein Spiel, kein Update",
-           "Dieses Update ist für {}, das Spiel ist {}: Nimm das Update derselben Region",
-           "Dieses Update ist Version {}, der Port braucht 1.11",
-           "Kein Update gefunden: Ohne 1.11 startet das Spiel nicht",
-           "Update 1.11 wurde nicht gefunden.\n\nDer Port startet nur die ausführbare Datei von Version 1.11: Ohne "
-           "sie hält das Spiel beim Start an. Wähle den Ordner des Updates unter Ordner, oder lege ihn neben das "
-           "Spiel mit dem Namen {}-patch.",
-           "Der Update-Ordner ist nicht verwendbar: {}.",
-           "Trotzdem spielen? (Nein öffnet das Fenster Ordner.)"],
-    "it": ["Aggiornamento 1.11",
-           "Questa cartella non ha eboot.bin e sce_sys\\param.sfo (né una cartella uroot che li contenga)",
-           "Questa è la cartella del gioco: scegli quella dell'aggiornamento",
-           "Questa cartella contiene un gioco, non un aggiornamento",
-           "Questo aggiornamento è per {}, e il gioco è {}: usa l'aggiornamento della stessa regione",
-           "Questo aggiornamento è la versione {}, e il port richiede la 1.11",
-           "Nessun aggiornamento trovato: il gioco non si avvia senza la 1.11",
-           "L'aggiornamento 1.11 non è stato trovato.\n\nIl port avvia solo l'eseguibile della versione 1.11: senza "
-           "di esso il gioco si ferma all'avvio. Scegli la cartella dell'aggiornamento in Cartelle, oppure mettila "
-           "accanto al gioco con il nome {}-patch.",
-           "La cartella dell'aggiornamento non va bene: {}.",
-           "Giocare comunque? (No apre la finestra Cartelle.)"],
-    "pl": ["Aktualizacja 1.11",
-           "Ten folder nie ma eboot.bin i sce_sys\\param.sfo (ani folderu uroot z nimi)",
-           "To jest folder samej gry: wybierz folder aktualizacji",
-           "Ten folder zawiera grę, a nie aktualizację",
-           "Ta aktualizacja jest dla {}, a gra to {}: użyj aktualizacji z tego samego regionu",
-           "Ta aktualizacja to wersja {}, a port potrzebuje 1.11",
-           "Nie znaleziono aktualizacji: gra nie uruchomi się bez 1.11",
-           "Nie znaleziono aktualizacji 1.11.\n\nPort uruchamia tylko plik wykonywalny wersji 1.11: bez niej gra "
-           "zatrzymuje się podczas startu. Wybierz folder aktualizacji w oknie Foldery albo umieść go obok gry pod "
-           "nazwą {}-patch.",
-           "Folder aktualizacji nie nadaje się: {}.",
-           "Grać mimo to? (Nie otwiera okno Foldery.)"],
-    "ru": ["Обновление 1.11",
-           "В этой папке нет eboot.bin и sce_sys\\param.sfo (и нет папки uroot с ними)",
-           "Это папка самой игры: выберите папку обновления",
-           "В этой папке игра, а не обновление",
-           "Это обновление для {}, а игра — {}: используйте обновление того же региона",
-           "Это обновление версии {}, а порту нужна 1.11",
-           "Обновление не найдено: без 1.11 игра не запустится",
-           "Обновление 1.11 не найдено.\n\nПорт запускает только исполняемый файл версии 1.11: без него игра "
-           "останавливается при запуске. Выберите папку обновления в окне «Папки» или положите её рядом с игрой "
-           "под именем {}-patch.",
-           "Папка обновления не подходит: {}.",
-           "Всё равно играть? («Нет» открывает окно «Папки».)"],
-    "ja": ["アップデート 1.11",
-           "このフォルダーには eboot.bin と sce_sys\\param.sfo がありません (中の uroot フォルダーにもありません)",
-           "これはゲーム本体のフォルダーです。アップデートのフォルダーを選んでください",
-           "このフォルダーはアップデートではなくゲーム本体です",
-           "このアップデートは {} 用で、ゲームは {} です。同じ地域のアップデートを使ってください",
-           "このアップデートはバージョン {} です。移植版には 1.11 が必要です",
-           "アップデートが見つかりません。1.11 がないとゲームは起動しません",
-           "アップデート 1.11 が見つかりません。\n\n移植版はバージョン 1.11 の実行ファイルでしか動きません。"
-           "ないとゲームは起動中に止まります。「フォルダー」でアップデートのフォルダーを選ぶか、ゲームの隣に "
-           "{}-patch という名前で置いてください。",
-           "アップデートのフォルダーは使えません: {}。",
-           "このままプレイしますか? (「いいえ」でフォルダーのウィンドウを開きます。)"],
+# Under the game folder (Folders window): green when the game's executable is 1.11's or update 1.11 is
+# next to it (or chosen), red otherwise.
+GAME_UPDATE_KEYS = ("game_update_found", "game_update_missing")
+GAME_UPDATE_TEXT = {
+    "pt": ["Jogo com atualização v1.11 achada",
+           "O executável do jogo não tem a atualização v1.11, e nenhuma pasta com a atualização foi achada ao lado"],
+    "en": ["Game with update v1.11 found",
+           "The game's executable does not have update v1.11, and no folder with the update was found next to it"],
+    "es": ["Juego con actualización v1.11 encontrado",
+           "El ejecutable del juego no tiene la actualización v1.11, y no se encontró ninguna carpeta con la "
+           "actualización junto a él"],
+    "fr": ["Jeu avec mise à jour v1.11 trouvé",
+           "L'exécutable du jeu n'a pas la mise à jour v1.11, et aucun dossier contenant la mise à jour n'a été "
+           "trouvé à côté"],
+    "de": ["Spiel mit Update v1.11 gefunden",
+           "Die ausführbare Datei des Spiels hat nicht das Update v1.11, und daneben wurde kein Ordner mit dem "
+           "Update gefunden"],
+    "it": ["Gioco con aggiornamento v1.11 trovato",
+           "L'eseguibile del gioco non ha l'aggiornamento v1.11, e accanto non è stata trovata nessuna cartella "
+           "con l'aggiornamento"],
+    "pl": ["Znaleziono grę z aktualizacją v1.11",
+           "Plik wykonywalny gry nie ma aktualizacji v1.11, a obok nie znaleziono folderu z aktualizacją"],
+    "ru": ["Игра с обновлением v1.11 найдена",
+           "В исполняемом файле игры нет обновления v1.11, и рядом не найдено папки с обновлением"],
+    "ja": ["アップデート v1.11 付きのゲームが見つかりました",
+           "ゲームの実行ファイルにはアップデート v1.11 がなく、隣にアップデートのフォルダーも見つかりませんでした"],
 }
-for _code, _values in UPDATE_FOLDER_TEXT.items():
-    TEXTS[_code].update(zip(UPDATE_FOLDER_KEYS, _values))
+for _code, _values in GAME_UPDATE_TEXT.items():
+    TEXTS[_code].update(zip(GAME_UPDATE_KEYS, _values))
 
 
 def tool(name):
@@ -2182,18 +2339,53 @@ def tool(name):
         sys.path.pop(0)
 
 
+def sfo_values(path):
+    """The entries of a param.sfo (strings and integers); tools/install_update.py's reader, kept here
+    because the release package does not ship that tool."""
+    data = Path(path).read_bytes()
+    magic, _, keys, values, count = struct.unpack_from("<IIIII", data)
+    if magic != 0x46535000:
+        raise ValueError("not a param.sfo")
+    found = {}
+    for i in range(count):
+        key_at, kind, length, _, value_at = struct.unpack_from("<HHIII", data, 20 + i * 16)
+        key = data[keys + key_at:data.index(bytes(1), keys + key_at)].decode("ascii", "replace")
+        raw = data[values + value_at:values + value_at + length]
+        found[key] = struct.unpack("<I", raw[:4])[0] if kind == 0x0404 else             raw.rstrip(bytes(1)).decode("utf-8", "replace")
+    return found
+
+
+def base_executable(eboot):
+    """True when `eboot` is version 1.00's executable: it imports sceRemoteplayGetConnectionStatus
+    (NID g3PNjYKWqnQ), which 1.11's no longer does (tools/probe_tlou.py base_executable)."""
+    try:
+        with open(eboot, "rb") as f:
+            tail = b""
+            while chunk := f.read(1 << 22):
+                if b"g3PNjYKWqnQ" in tail + chunk:
+                    return True
+                tail = chunk[-10:]
+    except OSError:
+        pass
+    return False
+
+
+def update_root(folder):
+    """`folder`'s uroot or `folder` itself, the first holding eboot.bin and sce_sys/param.sfo; None otherwise."""
+    folder = Path(folder)
+    return next((candidate for candidate in (folder / "uroot", folder)
+                 if (candidate / "eboot.bin").is_file() and (candidate / "sce_sys/param.sfo").is_file()), None)
+
+
 def check_update_folder(folder, game):
     """(update folder, None) when `folder` (or its uroot) holds update 1.11 of the game in `game`,
     else (None, (text key, values))."""
-    folder = Path(folder)
-    root = next((candidate for candidate in (folder / "uroot", folder)
-                 if (candidate / "eboot.bin").is_file() and (candidate / "sce_sys/param.sfo").is_file()), None)
+    root = update_root(folder)
     if root is None:
         return None, ("update_no_files",)
     try:
         if root.resolve() == Path(game).resolve():
             return None, ("update_is_game",)
-        sfo_values = tool("install_update").sfo_values
         update = sfo_values(root / "sce_sys/param.sfo")
         base = sfo_values(Path(game) / "sce_sys/param.sfo") if (Path(game) / "sce_sys/param.sfo").is_file() else {}
     except Exception:
@@ -2208,28 +2400,24 @@ def check_update_folder(folder, game):
 
 
 def found_update(game):
-    """The update tools/probe_tlou.py finds next to the game folder without a chosen one, or None."""
+    """The update tools/probe_tlou.py finds next to the game folder without a chosen one (the folder
+    or its uroot, as a PKG extracts it), or None."""
     game = Path(game)
-    return next((candidate for candidate in (game.parent / (game.name + s) for s in ("-patch", "-update"))
-                 if (candidate / "eboot.bin").is_file() and (candidate / "sce_sys/param.sfo").is_file()), None)
+    return next(filter(None, (update_root(game.parent / (game.name + s)) for s in ("-patch", "-update"))), None)
 
 
-def update_problem(folders):
-    """Why the game would run without update 1.11, as (text key, values); None when it has it: the
-    folder chosen, the one next to the game, or the update merged into the game folder (patch.psarc;
-    a merge that kept 1.00's eboot.bin is merged_with_base_executable's message)."""
+def game_has_update(folders):
+    """True when the game folder's own eboot.bin is 1.11's (the update merged in), or when the update
+    folder next to it holds update 1.11 of this game."""
     game = game_folder(folders)
-    if folders.get("update"):
-        _, problem = check_update_folder(folders["update"], game)
-        return problem and ("update_chosen_bad", problem)
+    eboot = game / "eboot.bin"
+    if eboot.is_file() and not base_executable(eboot):
+        return True
     update = found_update(game)
-    if update is not None:
-        _, problem = check_update_folder(update, game)
-        return problem and ("update_chosen_bad", problem)
-    return None if (game / "patch.psarc").is_file() else ("update_missing", game.name)
+    return update is not None and check_update_folder(update, game)[1] is None
 
 BG, PANEL, TEXT, MUTED, ACCENT, ACCENT_HOT = "#090909", "#141414", "#ece9e2", "#8f8f88", "#c8862a", "#e4a23f"
-DISABLED, ERROR = "#2b2b2b", "#e06c5a"
+DISABLED, ERROR, OK = "#2b2b2b", "#e06c5a", "#6cc070"
 
 
 def read_ini(path=None):
@@ -2509,9 +2697,6 @@ def game_env(switches, base=None, overrides=None, folders=None):
     env["GOW3_GUEST_PRIORITY"] = overrides.get("GOW3_GUEST_PRIORITY", "1")
     if folders and folders.get("cache"):
         env["GOW3_GPU_CACHE_DIR"] = folders["cache"]
-    if folders and folders.get("update"):
-        env["TLOU_UPDATE"] = folders["update"]   # tools/probe_tlou.py find_update
-    env["GOW3_NO_MOTION_BLUR"] = "0" if switches["motion_blur"] else "1"
     env["TLOU_JOB_SLEEP"] = "1" if switches["job_sleep"] else "0"
     env["TLOU_PRO_SHADOWS"] = "1" if switches["pro_shadows"] else "0"
     env["TLOU_AMBIENT_SHADOWS"] = "half" if switches.get("ambient_half", True) else "quarter"
@@ -3118,7 +3303,7 @@ class PadView:
 
 
 class Launcher(tk.Tk):
-    WIDTH, HEIGHT = 1180, 740   # room for Video memory (14 Nov), the light beams (24 Nov) and anisotropic filtering (25 Nov 2026)
+    WIDTH, HEIGHT = 1180, 818   # room for Video memory (14 Nov), the light beams (24 Nov), anisotropic filtering (25 Nov), the extra shadows and the texture quality and detail distance (29 Nov 2026)
 
     def __init__(self, seconds=0):
         # Its own taskbar entry and icon, not those of pythonw.exe (a Windows thing: on Linux the
@@ -3133,6 +3318,8 @@ class Launcher(tk.Tk):
         self.was_running = False
         self.debug_window = None
         self.folders_window = None
+        self.post_window = None
+        self.light_window = None
         self.controls_window = None
         self.language = read_ui_language()
         self.folders = read_folders()
@@ -3192,7 +3379,8 @@ class Launcher(tk.Tk):
     def build(self):
         """The whole window: called again when the launcher's language changes."""
         for child in self.winfo_children():
-            if child not in (self.debug_window, self.folders_window, self.controls_window):
+            if child not in (self.debug_window, self.folders_window, self.controls_window, self.post_window,
+                             self.light_window):
                 child.destroy()
         ini, switches = read_ini(), read_switches()
         canvas = self.canvas = tk.Canvas(self, width=self.WIDTH, height=self.HEIGHT, bg=BG, highlightthickness=0)
@@ -3238,7 +3426,12 @@ class Launcher(tk.Tk):
         self.preset_labels = self.labels(PRESETS)
         self.preset = self.choice(panel, row + 4, self.t("quality"), list(self.preset_labels),
                                   key_for(self.preset_labels, ini.get("preset"), self.t("q_native")))
-        self.vsync = self.check(panel, row + 5, self.t("vsync"), ini.get("vsync", "0") == "1")
+        self.vsync_labels = {self.t(key): key for key in VSYNC_MODES}
+        on = ini.get("vsync", "0") == "1"
+        mode = ini.get("vsync_on_mode", "fifo") if on else ini.get("vsync_off_mode", "mailbox")
+        current = next((key for key, (state, _, value) in VSYNC_MODES.items() if state == on and value == mode),
+                       "vs_fifo" if on else "vs_mailbox")
+        self.vsync = self.choice(panel, row + 5, self.t("vsync"), list(self.vsync_labels), self.t(current))
         self.show_fps = self.check(panel, row + 6, self.t("show_fps"), ini.get("show_fps", "1") == "1")
         self.ambient_half = self.check(panel, row + 7, self.t("ambient_half"), switches["ambient_half"])
         self.quarter_depth = self.check(panel, row + 8, self.t("quarter_depth"), switches["quarter_depth"])
@@ -3251,25 +3444,42 @@ class Launcher(tk.Tk):
         self.aniso = self.choice(panel, row + 10, self.t("aniso"), list(self.aniso_labels),
                                  key_for(self.aniso_labels, ini.get("anisotropic_filter"), self.t("aniso_off")))
         self.info(panel, row + 10, "aniso")
+        self.texture_labels = {self.t("texture_high"): "high", self.t("texture_low"): "low"}
+        self.texture_quality = self.choice(panel, row + 11, self.t("texture_quality"), list(self.texture_labels),
+                                           key_for(self.texture_labels, ini.get("texture_quality"),
+                                                   self.t("texture_high")))
+        self.info(panel, row + 11, "texture_quality")
+        self.detail_labels = {self.t("detail_default"): "100", **{d + "%": d for d in DETAIL_DISTANCES}}
+        self.detail_distance = self.choice(panel, row + 12, self.t("detail_distance"), list(self.detail_labels),
+                                           key_for(self.detail_labels, ini.get("fade_distance"),
+                                                   self.t("detail_default")))
+        self.info(panel, row + 12, "detail_distance")
         self.info(panel, row + 3, "upscaler")
         self.info(panel, row + 4, "quality")
         self.info(panel, row + 5, "vsync")
         self.info(panel, row + 7, "ambient_half")
         self.info(panel, row + 8, "quarter_depth")
-        row = self.section(panel, row + 11, self.t("game"))
-        self.motion_blur = self.check(panel, row, self.t("motion_blur"), switches["motion_blur"])
+        row = self.section(panel, row + 13, self.t("game"))
+        self.post_off = post_effects_off(ini, switches)
+        if "post_effects_off" not in ini:    # once, from the old motion blur switch
+            write_ini({"post_effects_off": ",".join(n for n in POST_EFFECTS if n in self.post_off) or "none"})
+        tk.Button(panel, text=self.t("post_effects"), command=self.open_post_effects, bg=PANEL, fg=TEXT, bd=0,
+                  cursor="hand2", activebackground="#222", activeforeground=ACCENT, font=("Segoe UI", 10),
+                  anchor="w", padx=8).grid(row=row, column=0, columnspan=2, sticky="w", pady=2)
         self.job_sleep = self.check(panel, row + 1, self.t("job_sleep"), switches["job_sleep"])
         self.profile = self.check(panel, row + 2, self.t("profile"), switches["profile"])
         self.background_shaders = self.check(panel, row + 3, self.t("background_shaders"), switches["background_shaders"])
-        self.pro_shadows = self.check(panel, row + 4, self.t("pro_shadows"), switches["pro_shadows"])
-        self.volumetric_rays = self.check(panel, row + 5, self.t("volumetric_rays"),
-                                          switches.get("volumetric_rays", False))
-        self.info(panel, row, "motion_blur")
+        self.pro_shadows = tk.BooleanVar(value=switches["pro_shadows"])
+        self.volumetric_rays = tk.BooleanVar(value=switches.get("volumetric_rays", False))
+        self.extra_shadows = tk.BooleanVar(value=ini.get("fire_shadows", "0") == "1")
+        tk.Button(panel, text=self.t("light_options"), command=self.open_light_options, bg=PANEL, fg=TEXT, bd=0,
+                  cursor="hand2", activebackground="#222", activeforeground=ACCENT, font=("Segoe UI", 10),
+                  anchor="w", padx=8).grid(row=row + 4, column=0, columnspan=2, sticky="w", pady=2)
+        self.info(panel, row, "post_effects")
         self.info(panel, row + 1, "job_sleep")
         self.info(panel, row + 2, "profile")
         self.info(panel, row + 3, "background_shaders")
-        self.info(panel, row + 4, "pro_shadows")
-        self.info(panel, row + 5, "volumetric_rays")
+        self.info(panel, row + 4, "light_options")
 
         self.play_button = tk.Button(self, text=self.t("play"), command=self.play, bg=ACCENT, fg=BG,
                                      activebackground=ACCENT_HOT, activeforeground=BG, bd=0, relief="flat",
@@ -3371,7 +3581,7 @@ class Launcher(tk.Tk):
         window = self.debug_window
         if window is not None and window.winfo_exists():
             window.destroy()
-        for window in (self.folders_window, self.controls_window):
+        for window in (self.folders_window, self.controls_window, self.post_window, self.light_window):
             if window is not None and window.winfo_exists():
                 window.destroy()
         self.build()
@@ -3385,7 +3595,7 @@ class Launcher(tk.Tk):
         return ""
 
     def switches(self):
-        return {"motion_blur": self.motion_blur.get(), "job_sleep": self.job_sleep.get(), "profile": self.profile.get(),
+        return {"motion_blur": "motion_blur" not in self.post_off, "job_sleep": self.job_sleep.get(), "profile": self.profile.get(),
                 "background_shaders": self.background_shaders.get(), "pro_shadows": self.pro_shadows.get(),
                 "ambient_half": self.ambient_half.get(), "quarter_depth": self.quarter_depth.get(),
                 "low_vram": self.vram_labels.get(self.low_vram.get(), "auto"),
@@ -3397,13 +3607,21 @@ class Launcher(tk.Tk):
             self.pro_shadows.set(False)
         self.save()
 
+    def vsync_ini(self):
+        """The VSync list's entry as tlou.ini keys: vsync and that state's mode (the other
+        state's mode stays as it is, for the in-game VSync switch)."""
+        state, key, value = VSYNC_MODES[self.vsync_labels.get(self.vsync.get(), "vs_mailbox")]
+        return {"vsync": state, key: value}
+
     def save(self):
         write_ini({"display_mode": self.display_labels[self.display.get()],
                    "output_res": self.resolution_labels[self.resolution.get()],
                    "fps_limit": self.fps.get(), "upscaler": self.upscaler_labels[self.upscaler.get()],
-                   "preset": self.preset_labels[self.preset.get()], "vsync": int(self.vsync.get()),
+                   "preset": self.preset_labels[self.preset.get()], **self.vsync_ini(),
                    "anisotropic_filter": self.aniso_labels[self.aniso.get()],
-                   "show_fps": int(self.show_fps.get()),
+                   "texture_quality": self.texture_labels[self.texture_quality.get()],
+                   "fade_distance": self.detail_labels[self.detail_distance.get()],
+                   "show_fps": int(self.show_fps.get()), "fire_shadows": int(self.extra_shadows.get()),
                    "system_language": self.system_labels[self.system_language.get()]})
         SWITCHES.write_text(json.dumps({**self.switches(), "ui_language": self.language, "folders": self.folders,
                                         "overrides": self.overrides},
@@ -3444,12 +3662,6 @@ class Launcher(tk.Tk):
         if merged_with_base_executable(game):
             messagebox.showerror(self.title(), self.t("merged_old_exe").format(game.name), parent=self)
             return
-        problem = update_problem(self.folders)
-        if problem and not messagebox.askyesno(self.title(), self.problem_text(problem) + "\n\n"
-                                               + self.t("update_play_anyway"), icon="warning", default="no",
-                                               parent=self):
-            self.open_folders()
-            return
         self.play_button.config(state="disabled", text=self.t("starting"), bg=DISABLED)
         env = game_env(self.switches(), overrides=self.overrides, folders=self.folders)
         if self.profile.get():
@@ -3462,20 +3674,16 @@ class Launcher(tk.Tk):
                 game_command(python_exe(), self.folders, self.seconds), cwd=ROOT, env=env,
                 stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, **kwargs)
 
-    def problem_text(self, problem):
-        """The text of a (text key, values) problem; a value may itself be one."""
-        key, *values = problem
-        return self.t(key).format(*(self.problem_text(v) if isinstance(v, tuple) else v for v in values))
-
     def note(self):
         key, *values = self.update_note
         return self.t(key).format(*values)
 
     def check_updates(self):
         """Looks for a newer release in the background; a copy run from the source tree (no VERSION)
-        is never updated. Offline or GitHub's rate limit: nothing is shown."""
+        is never updated, nor one RecompLauncher started (it updates the port itself). Offline or
+        GitHub's rate limit: nothing is shown."""
         current = updater.installed_version(ROOT)
-        if current is None or self.update_busy:
+        if current is None or self.update_busy or updater.managed():
             return
         result = []
 
@@ -4374,6 +4582,68 @@ class Launcher(tk.Tk):
 
         self.reset_link(outer, reset)
 
+    def save_post_effects(self):
+        """Only this key: the game writes the file too (PC SETTINGS), so the launcher's other
+        saves leave it alone."""
+        write_ini({"post_effects_off": ",".join(n for n in POST_EFFECTS if n in self.post_off) or "none"})
+        self.save()
+
+    def open_post_effects(self):
+        """The post-processing effects, one switch each (ticked: the game draws it)."""
+        if self.post_window is not None and self.post_window.winfo_exists():
+            self.post_window.lift()
+            return
+        self.post_window = window = tk.Toplevel(self, bg=BG)
+        window.title(self.t("post_effects").rstrip("."))
+        window.resizable(False, False)
+        window.geometry(f"+{self.winfo_rootx() + 60}+{self.winfo_rooty() + 90}")
+        # The game may have changed them (PC SETTINGS) since the launcher started.
+        self.post_off = post_effects_off(read_ini(), self.switches())
+        tk.Label(window, text=self.t("post_note"), bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
+                 wraplength=420).grid(row=0, column=0, sticky="w", padx=16, pady=(14, 6))
+        window.switches = {}
+        for row, name in enumerate(POST_EFFECTS, start=1):
+            variable = tk.BooleanVar(value=name not in self.post_off)
+
+            def changed(name=name, variable=variable):
+                if variable.get():
+                    self.post_off.discard(name)
+                else:
+                    self.post_off.add(name)
+                self.save_post_effects()
+
+            tk.Checkbutton(window, text=self.t("post_" + name), variable=variable, command=changed, bg=BG, fg=TEXT,
+                           selectcolor=PANEL, activebackground=BG, activeforeground=TEXT, font=("Segoe UI", 10), bd=0,
+                           highlightthickness=0, anchor="w").grid(row=row, column=0, sticky="w", padx=16)
+            window.switches[name] = variable    # (tests)
+        tk.Frame(window, bg=BG, height=12).grid(row=len(POST_EFFECTS) + 1, column=0)
+
+    def open_light_options(self):
+        """The PS4 Pro's shadows, the camera-ray volumetric light and the extra shadows, each with
+        what it does (the main screen's info texts) under it."""
+        if self.light_window is not None and self.light_window.winfo_exists():
+            self.light_window.lift()
+            return
+        self.light_window = window = tk.Toplevel(self, bg=BG)
+        window.title(self.t("light_options").rstrip("."))
+        window.resizable(False, False)
+        window.geometry(f"+{self.winfo_rootx() + 60}+{self.winfo_rooty() + 90}")
+        tk.Label(window, text=self.t("light_note"), bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
+                 wraplength=460).grid(row=0, column=0, sticky="w", padx=16, pady=(14, 6))
+        infos = INFO_TEXT.get(self.language, INFO_TEXT["en"])
+        variables = {"pro_shadows": self.pro_shadows, "volumetric_rays": self.volumetric_rays,
+                     "extra_shadows": self.extra_shadows}
+        for index, name in enumerate(LIGHT_OPTIONS):
+            tk.Checkbutton(window, text=self.t(name), variable=variables[name], command=self.save, bg=BG, fg=TEXT,
+                           selectcolor=PANEL, activebackground=BG, activeforeground=TEXT, font=("Segoe UI", 10), bd=0,
+                           highlightthickness=0, anchor="w").grid(row=1 + 2 * index, column=0, sticky="w", padx=16,
+                                                                  pady=(6, 0))
+            tk.Label(window, text=infos.get(name) or INFO_TEXT["en"].get(name, ""), bg=BG, fg=MUTED,
+                     font=("Segoe UI", 9), justify="left", wraplength=460).grid(row=2 + 2 * index, column=0,
+                                                                                sticky="w", padx=(40, 16))
+        window.switches = variables    # (tests)
+        tk.Frame(window, bg=BG, height=12).grid(row=2 + 2 * len(LIGHT_OPTIONS), column=0)
+
     def open_folders(self):
         if self.folders_window is not None and self.folders_window.winfo_exists():
             self.folders_window.lift()
@@ -4393,53 +4663,42 @@ class Launcher(tk.Tk):
         area.grid(row=row, column=0, sticky="ew", padx=16, pady=(12, 4))
         area.columnconfigure(0, weight=1)
         tk.Label(area, text=text and self.t(text), bg=BG, fg=ACCENT, font=("Segoe UI Semibold", 9)).grid(row=0, column=0, sticky="w")
-        def default_path():
-            if key != "update":
-                return str(default)
-            game = game_folder(self.folders)   # the one probe_tlou.py would find, else the name it looks for
-            return str(found_update(game) or game.parent / (game.name + "-patch"))
-
-        shown = tk.StringVar(value=self.folders.get(key) or default_path())
+        shown = tk.StringVar(value=self.folders.get(key) or str(default))
         tk.Entry(area, textvariable=shown, state="readonly", readonlybackground=PANEL, fg=TEXT, bd=0, width=70,
                  font=("Segoe UI", 10)).grid(row=1, column=0, sticky="ew", ipady=4)
         error = tk.Label(area, bg=BG, fg=ERROR, font=("Segoe UI", 9), justify="left", wraplength=560)
         error.grid(row=2, column=0, sticky="w")
 
-        def update_state():
-            """The update row: its folder and whether the game would run without update 1.11."""
-            shown.set(self.folders.get("update") or default_path())
-            problem = update_problem(self.folders)
-            if problem and problem[0] == "update_missing":
-                problem = ("update_none",)
-            error.config(text=problem and self.problem_text(problem) or "", fg=ERROR)
-
         def change(value):
             if key == "game" and value and not (Path(value) / "eboot.bin").is_file():
                 error.config(text=self.t("no_eboot"), fg=ERROR)
                 return
-            if key == "update" and value:
-                root, problem = check_update_folder(value, game_folder(self.folders))
-                if problem:
-                    error.config(text=self.problem_text(problem), fg=ERROR)
-                    return
-                value = str(root)   # its uroot when the folder chosen holds one
             error.config(text="", fg=ERROR)
             if value:
                 self.folders[key] = value
             else:
                 self.folders.pop(key, None)
-            shown.set(value or default_path())
+            shown.set(value or str(default))
             self.save()
             if key == "game":
                 self.art = load_art(self.WIDTH, self.HEIGHT, game_folder(self.folders))
                 self.set_icon()
                 self.build()
-            if key in ("game", "update") and getattr(window, "update_state", None):
-                window.update_state()
+            if key == "game" and getattr(window, "game_status", None):
+                window.game_status()
 
-        if key == "update":
-            window.update_state = update_state
-            update_state()
+        if key == "game":
+            status = tk.Label(area, font=("Segoe UI Semibold", 9), bg=BG, justify="left", wraplength=560)
+            status.grid(row=3, column=0, columnspan=3, sticky="w", pady=(2, 0))
+
+            def game_status():
+                """Green when the game's executable is 1.11's or update 1.11 sits next to it, else red."""
+                found = game_has_update(self.folders)
+                status.config(text=self.t("game_update_found" if found else "game_update_missing"),
+                              fg=OK if found else ERROR)
+
+            window.game_status = game_status
+            game_status()
 
         def browse():
             chosen = filedialog.askdirectory(parent=window, initialdir=shown.get())

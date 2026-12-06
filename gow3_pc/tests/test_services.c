@@ -41,7 +41,7 @@ static void test_playgo_build(void) {
     test_playgo_dat=1;
 }
 static int choice_next=-1;
-int gow3gpu_choice_begin(const char *title, const char *const *items, const char *const *images, int count, int focus) { (void)title; (void)items; (void)images; (void)focus; return count>0; }
+int gow3gpu_choice_begin(const char *title, const char *const *items, const char *const *images, int count, int focus, int deletable_from) { (void)title; (void)items; (void)images; (void)focus; (void)deletable_from; return count>0; }
 int gow3gpu_choice_poll(void) { return choice_next; }
 /* The game's own save list page (runtime_menu_saves.c) is never available here: the overlay list. */
 int runtime_menu_saves_open(int type, int count, int new_first, const char *const *labels, const char *const *pictures,
@@ -51,6 +51,7 @@ int runtime_menu_saves_open(int type, int count, int new_first, const char *cons
 int runtime_menu_saves_take_choice(void) { return -1; }
 int runtime_savedata_param(int32_t user, const char *dir, void *param) { (void)user; (void)dir; (void)param; return -1; }
 int runtime_savedata_icon(int32_t user, const char *dir, char *out, size_t size) { (void)user; (void)dir; (void)out; (void)size; return -1; }
+int runtime_savedata_trash(int32_t user, const char *dir) { (void)user; (void)dir; return -1; }
 static int trophy_lists_shown, trophies_shown, trophy_last_shown=-1;
 void gow3gpu_trophy_list(const char *pack, int list, const uint32_t earned[4]) { (void)pack; (void)list; (void)earned; ++trophy_lists_shown; }
 void gow3gpu_trophy_earned(int id) { ++trophies_shown; trophy_last_shown=id; }

@@ -63,6 +63,21 @@ static constexpr u32 RenderSizeMagic = 0x32535247u;
 /// presence also marks a compute shader translated with its full VGPR count and with waterfall
 /// loops over a relative register index served per lane (Translator::WaterfallLaneValue).
 static constexpr u32 UniformBarriersMagic = 0x33425547u;
+/// gow3 28 Nov 2026: starts the record of whether a fragment shader that reads a cube map was
+/// translated with the cube gradients (Shader::Optimization::CubeGradientsOn), "GCG1". Such
+/// shaders cached without the record compile again once; the others load as before.
+static constexpr u32 CubeGradientsMagic = 0x31474347u;
+
+/// The record's value: 0 off, else the version of the cube sampling (2: gradients and the
+/// coordinates kept off the face borders; 3: cube views where Shader::SampledAsCube, else 2).
+static u8 CubeGradientsRecord() {
+    return Shader::CubeViewsOn() ? 3 : Shader::Optimization::CubeGradientsOn() ? 2 : 0;
+}
+
+static bool ReadsCubeMap(const Shader::Info& info, const Shader::StageSpecialization& spec) {
+    return info.sw_stage == Shader::SwStage::Fragment &&
+           std::ranges::any_of(spec.images, [](const auto& image) { return image.is_cube; });
+}
 
 /// gow3: the cache name of a shader's SPIR-V. Shaders that gained multi-wave LDS barriers get a
 /// new name, so binaries cached before the fix are not found and only those shaders recompile.
@@ -385,6 +400,14 @@ std::atomic<u64> binary_restore_ns{}, binary_compile_ns{};
 std::atomic<u64> binary_restore_calls{}, binary_compile_calls{};
 std::atomic<u64> binary_key_ns{}, binary_load_ns{}, binary_handles_ns{};
 std::atomic<u64> binary_moved_to_shared{};
+// gow3 5 Dec 2026 (GOW3_PRECOMPILE): set on a precompile thread. A pipeline whose binary is stored
+// is not created at all (CreateCachedGraphicsPipeline returns success without one); one without
+// is compiled as usual, which saves its binary. The counts tell the precompile which it was.
+thread_local bool t_precompile_probe = false;
+thread_local u32 t_probe_had_binary = 0, t_probe_compiled = 0;
+/// The blob that says the precompile checked every stored pipeline for this driver: the
+/// driver's global pipeline binary key.
+constexpr std::string_view PrecompileStampName = "precompile-stamp";
 u64 ElapsedNs(std::chrono::steady_clock::time_point started) {
     return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(
                    std::chrono::steady_clock::now() - started).count());
@@ -536,6 +559,10 @@ vk::ResultValue<vk::UniquePipeline> CreateCachedGraphicsPipeline(
             ++binary_moved_to_shared; // gow3 25 Oct 2026: a file of before the shared store
         }
         binary_load_ns += ElapsedNs(load_started);
+        if (binaries && t_precompile_probe) {
+            ++t_probe_had_binary;
+            return vk::ResultValue<vk::UniquePipeline>{vk::Result::eSuccess, vk::UniquePipeline{}};
+        }
         if (binaries) {
             std::vector<VkPipelineBinaryKeyKHR> keys(binaries->size());
             std::vector<VkPipelineBinaryDataKHR> data(binaries->size());
@@ -583,6 +610,9 @@ vk::ResultValue<vk::UniquePipeline> CreateCachedGraphicsPipeline(
         destroy();
     }
     ++binary_misses;
+    if (t_precompile_probe) {
+        ++t_probe_compiled;
+    }
     flags.flags = vk::PipelineCreateFlags2{static_cast<VkPipelineCreateFlags>(info.flags)} |
                   vk::PipelineCreateFlagBits2::eCaptureDataKHR;
     auto result = create(nullptr, captured_info, false);
@@ -985,6 +1015,12 @@ void RegisterShaderMeta(const Shader::Info& info,
         tail.Write(Serialization::RenderSizeMagic);
         tail.Write(info.render_size_literals);
     }
+    // CubeGradients: whether its cube map samples were translated with them.
+    if (Serialization::ReadsCubeMap(info, spec)) {
+        Serialization::Writer tail{ar};
+        tail.Write(Serialization::CubeGradientsMagic);
+        tail.Write(Serialization::CubeGradientsRecord());
+    }
     // UniformBarrierPass (GOW3_UNIFORM_BARRIERS): whether it ran. Last, so earlier builds, which
     // stop at a record they do not know, still read the ones above.
     if (info.sw_stage == Shader::SwStage::Compute) {
@@ -1045,6 +1081,7 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
     // anything else ends them.
     bool has_tail = false, has_dma_record = false, has_uniform_record = false;
     u8 eligible = 0, applied = 1, dma_at_compile = 0, lds_bounds = 0, uniform_barriers = 0;
+    u8 cube_gradients = 0;
     info.render_size_record = false;
     info.render_size_literals = 0;
     while (ar.Remaining() >= sizeof(u32)) {
@@ -1063,12 +1100,20 @@ bool LoadShaderMeta(Serialization::Archive& ar, Shader::Info& info,
         } else if (magic == Serialization::UniformBarriersMagic && ar.Remaining() >= sizeof(u8)) {
             tail.Read(uniform_barriers);
             has_uniform_record = true;
+        } else if (magic == Serialization::CubeGradientsMagic && ar.Remaining() >= sizeof(u8)) {
+            tail.Read(cube_gradients);
         } else if (magic == Serialization::RenderSizeMagic && ar.Remaining() >= sizeof(u32)) {
             tail.Read(info.render_size_literals);
             info.render_size_record = true;
         } else {
             break;
         }
+    }
+    // gow3 28 Nov 2026: a fragment shader reading a cube map translated with the cube gradients
+    // the other way (or before them: no record) compiles again.
+    if (Serialization::ReadsCubeMap(info, spec) &&
+        cube_gradients != Serialization::CubeGradientsRecord()) {
+        return false;
     }
     // A shader translated under the other direct memory access setting compiles again, either way.
     if (has_dma_record &&
@@ -1339,6 +1384,98 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     return true;
 }
 
+namespace {
+std::filesystem::path ExecutableFolder() {
+#ifdef _WIN32
+    std::wstring path(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+    if (!length || length >= path.size()) {
+        return {};
+    }
+    path.resize(length);
+    return std::filesystem::path{path}.parent_path();
+#else
+    std::error_code error;
+    const auto exe = std::filesystem::read_symlink("/proc/self/exe", error);
+    return error ? std::filesystem::path{} : exe.parent_path();
+#endif
+}
+
+// gow3 5 Dec 2026 (GOW3_SEED_CACHE): a shader cache shipped with the game, one pack file per GPU
+// shader profile (seed-cache/*.pack next to the executable, or in GOW3_SEED_CACHE_DIR; made by
+// tools/make_seed_cache.py). The pack whose stored profile is this GPU's is attached to the cache
+// (DataBase::AttachSeed): its shader descriptions, SPIR-V and pipeline keys are read where the
+// cache has none, so those shaders need no translation, and the warm-up and the precompile see its
+// pipelines. Their pipeline binaries, which depend on the driver, are made by the precompile
+// (GOW3_PRECOMPILE): a seed not seen before (the blob "seed-imported" names the last one) clears
+// its stamp. Copying the 30,000 files into the cache instead took 308 s (each new file is
+// scanned by the antivirus).
+bool AttachSeedCache(const Shader::Profile& profile) {
+    const char* env = std::getenv("GOW3_SEED_CACHE");
+    if (env && env[0] == '0' && !env[1]) {
+        return false;
+    }
+    auto& db = Storage::DataBase::Instance();
+    if (db.LooseFolder().empty()) {
+        return false;
+    }
+    const char* dir_env = std::getenv("GOW3_SEED_CACHE_DIR");
+    const std::filesystem::path root =
+        dir_env && *dir_env ? std::filesystem::path{dir_env} : ExecutableFolder() / "seed-cache";
+    std::error_code error;
+    if (root.empty() || !std::filesystem::is_directory(root, error)) {
+        return false;
+    }
+    const auto matches = [&](std::span<const u8> stored_bytes) {
+        Shader::Profile stored{};
+        if (stored_bytes.size() != sizeof(stored)) {
+            return false;
+        }
+        std::memcpy(&stored, stored_bytes.data(), sizeof(stored));
+        return stored == profile;
+    };
+    const auto started = std::chrono::steady_clock::now();
+    std::string id;
+    std::filesystem::path attached;
+    for (std::filesystem::directory_iterator it(root, error), end; !error && it != end;
+         it.increment(error)) {
+        if (it->path().extension() == ".pack" && db.AttachSeed(it->path(), matches, id)) {
+            attached = it->path();
+            break;
+        }
+    }
+    if (attached.empty()) {
+        std::printf("Seed cache: none for this GPU's shader profile in %s\n",
+                    root.string().c_str());
+        return false;
+    }
+    bool seen = false;
+    if (db.Exists(Storage::BlobType::ShaderProfile, "seed-imported")) {
+        std::vector<u8> last;
+        db.Load(Storage::BlobType::ShaderProfile, "seed-imported", last);
+        seen = std::string_view{reinterpret_cast<const char*>(last.data()), last.size()} == id;
+    }
+    if (!seen) {
+        db.Save(Storage::BlobType::ShaderProfile, "seed-imported",
+                std::vector<u8>{id.begin(), id.end()});
+        // Its pipeline keys have no binaries for this driver yet.
+        db.Remove(Storage::BlobType::ShaderProfile, std::string{PrecompileStampName});
+    }
+    // The seed's order of use, for a cache without one: the background warm-up then starts with
+    // the pipelines a session needs first (it warms up none without an order).
+    std::vector<u8> order;
+    if (!db.Exists(Storage::BlobType::ShaderProfile, "warmup-order") &&
+        db.ReadSeedFile("warmup-order.bin", order)) {
+        db.Save(Storage::BlobType::ShaderProfile, "warmup-order", std::move(order));
+    }
+    std::printf("Seed cache: %s attached%s in %.3f s\n", attached.string().c_str(),
+                seen ? "" : " (new: its pipelines are precompiled)",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+    std::fflush(stdout);
+    return true;
+}
+} // namespace
+
 bool PipelineCache::CheckCacheProfile() {
     if (!EmulatorSettings.IsPipelineCacheEnabled()) {
         return false;
@@ -1356,7 +1493,7 @@ bool PipelineCache::CheckCacheProfile() {
         std::memcpy(profile_data.data(), &profile, sizeof(profile));
         Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "profile",
                                            std::move(profile_data));
-        return false;
+        return AttachSeedCache(profile); // a new cache: the seed's shaders, if any
     }
     if (profile_data.size() != sizeof(Shader::Profile)) {
         LOG_WARNING(Render, "Pipeline cache profile has unexpected size ({} != {})",
@@ -1384,6 +1521,7 @@ bool PipelineCache::CheckCacheProfile() {
                     return stored == profile;
                 });
             if (restored) {
+                AttachSeedCache(profile);
                 return true;
             }
         } else {
@@ -1394,8 +1532,9 @@ bool PipelineCache::CheckCacheProfile() {
         std::memcpy(profile_data.data(), &profile, sizeof(profile));
         Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "profile",
                                            std::move(profile_data));
-        return false;
+        return AttachSeedCache(profile);
     }
+    AttachSeedCache(profile);
     return true;
 }
 
@@ -1564,6 +1703,14 @@ struct PipelineCache::BackgroundWarmup {
     u32 loaded = 0, threads = 0, readers = 1;
     std::chrono::steady_clock::time_point started, last_batch;
     std::chrono::steady_clock::time_point last_pump{}, last_report{};
+    // GOW3_PRECOMPILE (StartPrecompile): the names to check, shared by the precompile jobs.
+    std::vector<std::string> precompile_names;
+    std::atomic<size_t> precompile_next{0};
+    std::atomic<u32> precompile_running{0};
+    std::atomic<u32> precompile_checked{0}, precompile_compiled{0}, precompile_had{0};
+    std::atomic<u32> precompile_compute{0}, precompile_unusable{0};
+    std::atomic<u64> precompile_wait_ns{0};
+    std::chrono::steady_clock::time_point precompile_started{};
     std::unique_ptr<WarmupPool> pool; ///< last: its jobs use the members above
 };
 
@@ -1955,6 +2102,7 @@ void PipelineCache::PumpWarmUp() {
                 binary_handles_ns.load() / 1e9, binary_restore_ns.load() / 1e9,
                 binary_compile_ns.load() / 1e9);
     Storage::DataBase::Instance().ReportPacks();
+    Storage::DataBase::Instance().ReportSeed();
     // gow3 13 Nov 2026: the packs written from the warm-up's reads, for the next start.
     Storage::DataBase::Instance().FinishPacks();
     extern std::atomic<u64> g_gow3_pipeline_total_ns, g_gow3_pipeline_driver_ns;
@@ -1969,6 +2117,254 @@ void PipelineCache::PumpWarmUp() {
     warm.finished = true;
     Gow3Overlay::SetBackgroundLoading(0, 0);
     Storage::DataBase::Instance().FinishPreload();
+    StartPrecompile(warm);
+}
+
+namespace {
+std::vector<u8> PrecompileStamp(const vk::PipelineBinaryKeyKHR& global) {
+    return {global.key.begin(), global.key.begin() + global.keySize};
+}
+
+// One shader stage read for the precompile: its own Program and module, never put in
+// program_cache (the GPU thread's).
+struct PrecompileStage {
+    vk::Device device;
+    std::unique_ptr<Program> program;
+    std::optional<Shader::Gcn::FetchShaderData> fetch;
+    vk::ShaderModule module{};
+    PrecompileStage() = default;
+    PrecompileStage(const PrecompileStage&) = delete;
+    PrecompileStage& operator=(const PrecompileStage&) = delete;
+    ~PrecompileStage() {
+        if (module) {
+            device.destroyShaderModule(module);
+        }
+    }
+};
+} // namespace
+
+void PipelineCache::StartPrecompile(BackgroundWarmup& warm) {
+    const char* env = std::getenv("GOW3_PRECOMPILE");
+    if (env && env[0] == '0' && !env[1]) {
+        return;
+    }
+    const auto& global = instance.GetPipelineBinaryGlobalKey();
+    if (!global.keySize || !EmulatorSettings.IsPipelineCacheEnabled()) {
+        return; // no pipeline binaries: the driver's own cache (vk_driver_pipeline_cache.h)
+    }
+    auto& db = Storage::DataBase::Instance();
+    if (db.Exists(Storage::BlobType::ShaderProfile, std::string{PrecompileStampName})) {
+        std::vector<u8> stamp;
+        db.Load(Storage::BlobType::ShaderProfile, std::string{PrecompileStampName}, stamp);
+        if (stamp == PrecompileStamp(global)) {
+            std::printf("Pipeline precompile: nothing to do (done for this driver)\n");
+            return;
+        }
+    }
+    static const u32 threads = [&warm] {
+        const char* count = std::getenv("GOW3_PRECOMPILE_THREADS");
+        const u32 wanted = count && *count ? u32(std::strtoul(count, nullptr, 10)) : 1u;
+        return std::clamp(wanted, 1u, warm.threads);
+    }();
+    warm.precompile_started = std::chrono::steady_clock::now();
+    warm.precompile_running = threads;
+    // The first job lists the store (a directory walk) before the others start checking.
+    warm.pool->Push([this, &warm] {
+        std::unordered_set<std::string> warmed{warm.order.begin(), warm.order.end()};
+        std::unordered_set<std::string> listed;
+        Storage::DataBase::Instance().ForEachBlobName(
+            Storage::BlobType::PipelineKey, [&](const std::string& name) {
+                if (!warmed.contains(name)) {
+                    listed.insert(name);
+                }
+            });
+        // The pipelines used before come first (most recent first), then the rest.
+        std::vector<std::string> names;
+        names.reserve(listed.size());
+        for (const auto& name : previous_warm_order) {
+            if (listed.erase(name)) {
+                names.push_back(name);
+            }
+        }
+        for (auto& name : listed) {
+            names.push_back(name);
+        }
+        warm.precompile_names = std::move(names);
+        std::printf("Pipeline precompile: %zu stored pipelines to check for binaries (%u "
+                    "low-priority thread(s), after the game's own compiles; GOW3_PRECOMPILE=0: "
+                    "off, GOW3_PRECOMPILE_THREADS=<n>)\n",
+                    warm.precompile_names.size(), warm.precompile_running.load());
+        std::fflush(stdout);
+        for (u32 i = 1; i < warm.precompile_running; ++i) {
+            warm.pool->Push([this, &warm] {
+                RunPrecompilePass(warm);
+                return true;
+            });
+        }
+        RunPrecompilePass(warm);
+        return true;
+    });
+}
+
+void PipelineCache::RunPrecompilePass(BackgroundWarmup& warm) {
+    using namespace std::chrono_literals;
+    auto& db = Storage::DataBase::Instance();
+    const vk::Device device = instance.GetDevice();
+    static const std::array<Shader::RuntimeInfo, MaxShaderStages> no_runtime_infos{};
+    std::unordered_map<u64, std::unique_ptr<PrecompileStage>> stages;
+    const auto load_stage = [&](PrecompileStage& stage, u64 hash) {
+        stage.device = device;
+        stage.program = std::make_unique<Program>();
+        Shader::StageSpecialization spec{};
+        spec.info = &stage.program->info;
+        size_t perm_idx{};
+        u64 binary_hash{};
+        // Old keys name metas removed since (a crowded shader): Load would log each one.
+        const auto meta_name = fmt::format("{:#018x}", hash);
+        if (!db.Exists(Storage::BlobType::ShaderMeta, meta_name)) {
+            return;
+        }
+        std::vector<u8> meta_blob;
+        db.Load(Storage::BlobType::ShaderMeta, meta_name, meta_blob);
+        if (meta_blob.empty()) {
+            return;
+        }
+        Serialization::Archive meta_ar{std::move(meta_blob)};
+        if (!LoadShaderMeta(meta_ar, stage.program->info, stage.fetch, spec, perm_idx,
+                            binary_hash) ||
+            IsCrowdedShader(stage.program->info.pgm_hash)) {
+            return;
+        }
+        std::vector<u32> spv;
+        db.Load(Storage::BlobType::ShaderBinary,
+                Serialization::ShaderBinaryName(stage.program->info.pgm_hash, perm_idx), spv);
+        if (spv.empty() ||
+            !BinaryMatchesMeta(spv, binary_hash, stage.program->info.pgm_hash, perm_idx) ||
+            StaleRenderSize(stage.program->info, spv)) {
+            return;
+        }
+        stage.module = CompileSPV(VolumetricLight::ModuleCode(stage.program->info, spv), device);
+    };
+    auto last_report = std::chrono::steady_clock::now();
+    bool stopped = false;
+    for (size_t i = warm.precompile_next.fetch_add(1, std::memory_order_relaxed);
+         i < warm.precompile_names.size();
+         i = warm.precompile_next.fetch_add(1, std::memory_order_relaxed)) {
+        // The game's own compiles go first: the driver serializes much of its work.
+        const auto wait_started = std::chrono::steady_clock::now();
+        while (compiler && compiler->Depth() > 0 && !warm.stopping) {
+            std::this_thread::sleep_for(10ms);
+        }
+        warm.precompile_wait_ns += ElapsedNs(wait_started);
+        if (warm.stopping) {
+            stopped = true;
+            break;
+        }
+        ++warm.precompile_checked;
+        std::vector<u8> data;
+        db.Load(Storage::BlobType::PipelineKey, warm.precompile_names[i], data);
+        if (data.empty()) {
+            ++warm.precompile_unusable;
+            continue;
+        }
+        try {
+            Serialization::Archive ar{std::move(data)};
+            Serialization::Reader pldata{ar};
+            u32 version{}, is_compute{};
+            pldata.Read(version);
+            if (version != Serialization::PipelineKeyVersion) {
+                ++warm.precompile_unusable;
+                continue;
+            }
+            pldata.Read(is_compute);
+            if (is_compute) {
+                ++warm.precompile_compute; // compute pipelines have no binaries
+                continue;
+            }
+            GraphicsPipelineKey key{};
+            key.Deserialize(ar);
+            GraphicsPipeline::SerializationSupport sdata{};
+            sdata.Deserialize(ar);
+            // Modules of earlier entries are kept for the ones that share them, up to a bound.
+            if (stages.size() >= 2048) {
+                stages.clear();
+            }
+            std::array<const Shader::Info*, MaxShaderStages> infos{};
+            std::array<vk::ShaderModule, MaxShaderStages> modules{};
+            std::optional<Shader::Gcn::FetchShaderData> fetch;
+            bool usable = true;
+            for (u32 s = 0; s < MaxShaderStages && usable; ++s) {
+                const u64 hash = key.stage_hashes[s];
+                if (!hash) {
+                    continue;
+                }
+                auto& slot = stages[hash];
+                if (!slot) {
+                    slot = std::make_unique<PrecompileStage>();
+                    load_stage(*slot, hash);
+                }
+                usable = slot->module != vk::ShaderModule{};
+                infos[s] = &slot->program->info;
+                modules[s] = slot->module;
+                fetch = slot->fetch; // as the warm-up: the last stage's
+            }
+            if (!usable) {
+                ++warm.precompile_unusable;
+                continue;
+            }
+            t_probe_had_binary = t_probe_compiled = 0;
+            t_precompile_probe = true;
+            SCOPE_EXIT { t_precompile_probe = false; };
+            {
+                GraphicsPipeline pipeline(instance, scheduler, desc_heap, profile, key,
+                                          *pipeline_cache, infos, no_runtime_infos, fetch,
+                                          modules, sdata, true);
+            }
+            if (t_probe_compiled) {
+                ++warm.precompile_compiled;
+            } else if (t_probe_had_binary) {
+                ++warm.precompile_had;
+            } else {
+                ++warm.precompile_unusable;
+            }
+        } catch (const std::exception&) {
+            ++warm.precompile_unusable;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_report >= 10s) {
+            last_report = now;
+            std::printf("Pipeline precompile: %u of %zu checked, %u compiled, %u had binaries, "
+                        "%u unusable (%.1f s)\n",
+                        warm.precompile_checked.load(), warm.precompile_names.size(),
+                        warm.precompile_compiled.load(), warm.precompile_had.load(),
+                        warm.precompile_unusable.load(),
+                        std::chrono::duration<double>(now - warm.precompile_started).count());
+            std::fflush(stdout);
+        }
+    }
+    stages.clear();
+    if (stopped) {
+        warm.precompile_next = warm.precompile_names.size(); // the other jobs stop too
+    }
+    // The last job to end reports, and stamps the store when every name was checked.
+    if (warm.precompile_running.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+        return;
+    }
+    const bool complete = warm.precompile_checked >= warm.precompile_names.size();
+    if (complete) {
+        db.Save(Storage::BlobType::ShaderProfile, std::string{PrecompileStampName},
+                PrecompileStamp(instance.GetPipelineBinaryGlobalKey()));
+    }
+    std::printf("Pipeline precompile: %s; %u compiled, %u had binaries, %u compute (no binaries), "
+                "%u unusable, %.1f s (%.1f s waiting for the game's compiles)\n",
+                complete ? "done" : "stopped at exit", warm.precompile_compiled.load(),
+                warm.precompile_had.load(), warm.precompile_compute.load(),
+                warm.precompile_unusable.load(),
+                std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                              warm.precompile_started)
+                    .count(),
+                warm.precompile_wait_ns.load() / 1e9);
+    std::fflush(stdout);
 }
 
 namespace {

@@ -53,6 +53,12 @@ def parse_version(text):
     return tuple(int(part) for part in match.groups()) if match else None
 
 
+def managed():
+    """True when RecompLauncher started this copy (RECOMPLAUNCHER=1): it installs and updates the
+    port from these releases itself, and an update of our own would replace its files under it."""
+    return os.environ.get("RECOMPLAUNCHER") == "1"
+
+
 def installed_version(root):
     """The package's version, or None for a copy run from the source tree."""
     try:

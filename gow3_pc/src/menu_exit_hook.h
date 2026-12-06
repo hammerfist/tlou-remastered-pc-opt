@@ -36,6 +36,9 @@
  * hook's too (the save list's "CONTINUE WITHOUT SAVING", src/runtime_menu_saves.c). */
 #define GOW3_MENU_TEXT_SUBTITLES_ON 0xccc1ab8bu
 #define GOW3_MENU_TEXT_SUBTITLES_OFF 0x0d65fe6au
+/* Its Triangle prompt (the cinematics' "COMMENTARY ON/OFF"): the save list's "DELETE". */
+#define GOW3_MENU_TEXT_COMMENTARY_ON 0xeca17f7eu
+#define GOW3_MENU_TEXT_COMMENTARY_OFF 0xf592bd8au
 enum {
     GOW3_MENU_ITEM_SIZE = 0x70, GOW3_MENU_ENTRY_SIZE = 24, GOW3_MENU_MAX_ITEMS = 63,
     GOW3_MENU_ITEM_HASH = 8, GOW3_MENU_ITEM_KIND = 0x10, GOW3_MENU_ITEM_LABEL = 0x28,
@@ -198,8 +201,8 @@ static inline unsigned gow3_menu_build_click_stub(unsigned char *out, uintptr_t 
     return k;
 }
 
-/* The text lookup's hook: text(table, sid) for sid in [TEXT_FIRST, TEXT_LAST] or one of the two
- * SUBTITLES texts goes to helper(table, sid) (a tail call: its answer is the lookup's), every
+/* The text lookup's hook: text(table, sid) for sid in [TEXT_FIRST, TEXT_LAST] or one of the
+ * footer prompts' SUBTITLES and COMMENTARY texts goes to helper(table, sid) (a tail call: its answer is the lookup's), every
  * other id to the lookup as it was (eax is free at a function's entry). The original entry (the
  * replayed bytes, then a jump back) starts at *original_at, for the helper's own lookups. */
 static inline unsigned gow3_menu_build_text_stub(unsigned char *out, uintptr_t helper, uintptr_t resume,
@@ -210,12 +213,17 @@ static inline unsigned gow3_menu_build_text_stub(unsigned char *out, uintptr_t h
     out[k++] = 0x89; out[k++] = 0xf0;                                    /* mov eax, esi */
     out[k++] = 0x2d; memcpy(out + k, &first, 4); k += 4;                 /* sub eax, first */
     out[k++] = 0x3d; memcpy(out + k, &count, 4); k += 4;                 /* cmp eax, count */
-    out[k++] = 0x72; out[k++] = 16;                                       /* jb helper */
-    const uint32_t on = GOW3_MENU_TEXT_SUBTITLES_ON, off = GOW3_MENU_TEXT_SUBTITLES_OFF;
-    out[k++] = 0x81; out[k++] = 0xfe; memcpy(out + k, &on, 4); k += 4;    /* cmp esi, SUBTITLES_ON */
-    out[k++] = 0x74; out[k++] = 8;                                        /* je helper */
-    out[k++] = 0x81; out[k++] = 0xfe; memcpy(out + k, &off, 4); k += 4;   /* cmp esi, SUBTITLES_OFF */
-    out[k++] = 0x75; out[k++] = 12;                                       /* jne original */
+    /* The footer prompts' texts: each `cmp esi, id; je helper` (8 bytes), then a jump past the
+     * helper's call to the original entry. */
+    static const uint32_t extra[] = {GOW3_MENU_TEXT_SUBTITLES_ON, GOW3_MENU_TEXT_SUBTITLES_OFF,
+                                     GOW3_MENU_TEXT_COMMENTARY_ON, GOW3_MENU_TEXT_COMMENTARY_OFF};
+    enum { EXTRA = sizeof(extra) / sizeof(extra[0]), HELPER = 14 + 8 * EXTRA + 2 };
+    out[k++] = 0x72; out[k++] = HELPER - 14;                              /* jb helper */
+    for (unsigned i = 0; i < EXTRA; ++i) {
+        out[k++] = 0x81; out[k++] = 0xfe; memcpy(out + k, &extra[i], 4); k += 4; /* cmp esi, id */
+        out[k++] = 0x74; out[k] = (unsigned char)(HELPER - (k + 1)); ++k;       /* je helper */
+    }
+    out[k++] = 0xeb; out[k++] = 12;                                       /* jmp original */
     out[k++] = 0x48; out[k++] = 0xb8; memcpy(out + k, &helper, 8); k += 8; /* mov rax, helper */
     out[k++] = 0xff; out[k++] = 0xe0;                                     /* jmp rax */
     *original_at = k;

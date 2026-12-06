@@ -36,6 +36,11 @@ class VkCtxScope;
 
 namespace Vulkan {
 
+/// gow3 5 Dec 2026 (GOW3_ORDER_WAIT_BLOCK): wakes the guest-write ordering waits that went to
+/// sleep (Scheduler::WaitHostCopies, WaitDeferredSignals, WaitGuestOrder); called after the
+/// counters they wait on advance. A fence and a load when nobody sleeps.
+void WakeOrderWaiters();
+
 /// gow3 25 Oct 2026 diagnostics (GOW3_PROFILE): the draw recording thread's current task (a
 /// RunInOrder function; null for draws and dispatches), for the guest-write ordering wait
 /// statistics (Scheduler::WaitDeferredSignals, WaitHostCopies).
@@ -861,6 +866,7 @@ public:
         Record([copy = std::forward<Func>(copy), this, seq](vk::CommandBuffer) {
             copy();
             host_copies_done.store(seq, std::memory_order_release);
+            WakeOrderWaiters();
         });
     }
 
@@ -1014,12 +1020,17 @@ private:
     std::deque<std::unique_ptr<RecordChunk>> recorder_queue;
     std::vector<std::unique_ptr<RecordChunk>> free_chunks;
     bool recorder_busy = false;
-    std::atomic<size_t> queued_chunks{0}; ///< recorder_queue.size() for lock-free polling
+    /// recorder_queue.size() for lock-free polling. gow3 26 Nov 2026 (the Driveclub port's
+    /// 5eb14cf): written by both threads at every hand-off, so a cache line of its own.
+    alignas(64) std::atomic<size_t> queued_chunks{0};
+    char queued_chunks_line[56]{};
     bool recorder_sleeping = false; ///< waiting on recorder_cv (guarded by recorder_mutex)
     bool direct_mode = false; ///< the command buffer is recorded on the caller's thread
     bool checkpoint_callers = false; ///< GOW3_GPU_CHECKPOINTS=2: marks CommandBuffer() callers
     u64 host_copies_issued = 0;
-    std::atomic<u64> host_copies_done{0};
+    /// gow3 26 Nov 2026: written by the recording thread after each host copy; own cache line.
+    alignas(64) std::atomic<u64> host_copies_done{0};
+    char host_copies_done_line[56]{};
     /// gow3: the guest range each recent RecordHostCopy reads, by sequence number (the
     /// recording thread's issuing thread only, like host_copies_issued).
     struct HostCopyRange {

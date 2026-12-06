@@ -716,11 +716,18 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
         // right before The Last of Us lost the device at a level change, every time.
         const bool depth_formats_differ = src->info.props.is_depth && dst->info.props.is_depth &&
                                           src->info.pixel_format != dst->info.pixel_format;
-        if (depth_formats_differ &&
+        // gow3 28 Nov 2026: the buffer path copies every level and the layers both images have
+        // (since 3 Nov), so depth arrays of other formats and layer counts are copied too. The
+        // Last of Us draws a fixed light's shadow once and keeps it: when its shadow array grew
+        // (D32_SFLOAT_S8_UINT 18 layers -> D32_SFLOAT 48) the dropped contents made a wall lamp's
+        // light flicker in the Quarantine Zone. GOW3_DEPTH_COPY_SKIP=1: dropped as before.
+        static const bool skip_differing = [] {
+            const char* env = std::getenv("GOW3_DEPTH_COPY_SKIP");
+            return env && env[0] == '1';
+        }();
+        if (depth_formats_differ && skip_differing &&
             (src->info.resources.levels != 1 || dst->info.resources.levels != 1 ||
              src->info.resources.layers != dst->info.resources.layers)) {
-            // The buffer path copies one level of equal layers; the old contents are dropped
-            // instead (the game draws the depth target again).
             static std::atomic<u32> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
                 std::printf("Depth copy between formats skipped: %s %u levels %u layers -> %s %u "
@@ -744,6 +751,20 @@ void Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
                 const char* env = std::getenv("GOW3_COPY_STAGING_SIZED");
                 return !(env && env[0] == '0');
             }();
+            if (depth_formats_differ &&
+                (src->info.resources.levels != dst->info.resources.levels ||
+                 src->info.resources.layers != dst->info.resources.layers)) {
+                static std::atomic<u32> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    std::printf("Depth copy between formats through a buffer: %s %u levels %u "
+                                "layers -> %s %u levels %u layers\n",
+                                vk::to_string(src->info.pixel_format).c_str(),
+                                src->info.resources.levels, src->info.resources.layers,
+                                vk::to_string(dst->info.pixel_format).c_str(),
+                                dst->info.resources.levels, dst->info.resources.layers);
+                    std::fflush(stdout);
+                }
+            }
             const u64 request =
                 sized || LowVram::Enabled() ? CopyWithBufferBytes(src, dst) : u64(128_MB);
             const auto copy_ref =
@@ -1108,7 +1129,7 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     };
 
     constexpr static vk::AccessFlags2 READ_MASK =
-        vk::AccessFlagBits2::eIndexRead | vk::AccessFlagBits2::eVertexAttributeRead |
+        vk::AccessFlagBits2::eIndirectCommandRead | vk::AccessFlagBits2::eIndexRead | vk::AccessFlagBits2::eVertexAttributeRead |
         vk::AccessFlagBits2::eUniformRead | vk::AccessFlagBits2::eShaderRead |
         vk::AccessFlagBits2::eColorAttachmentRead |
         vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eTransferRead |

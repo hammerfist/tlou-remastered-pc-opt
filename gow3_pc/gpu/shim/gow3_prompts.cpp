@@ -20,12 +20,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1721,12 +1724,14 @@ static bool ReadPromptQuad(const PromptGeometry& geom, Core::MemoryManager* memo
         }
     }
     // In the interface's 16:9 canvas, whatever the render target's width (the render scale changes
-    // it). On a wider display (GOW3_DISPLAY_ASPECT, runtime_hud.c) the canvas is the middle 16:9.
+    // it). On a wider display (GOW3_DISPLAY_ASPECT, runtime_hud.c) the canvas is the middle 16:9;
+    // on a narrower one (4:3, 16:10) it keeps the whole screen (tools/probe_tlou.py aspect_patch).
     static const float ratio = [] {
         int w = 0, h = 0;
         const char* env = std::getenv("GOW3_DISPLAY_ASPECT");
-        return env && std::sscanf(env, "%dx%d", &w, &h) == 2 && w > 0 && h > 0 ? float(w) / float(h) * 9.0f / 16.0f
-                                                                                : 1.0f;
+        return env && std::sscanf(env, "%dx%d", &w, &h) == 2 && w > 0 && h > 0
+                   ? std::max(float(w) / float(h) * 9.0f / 16.0f, 1.0f)
+                   : 1.0f;
     }();
     const float H = geom.viewport_h, W = H * 16.0f / 9.0f;
     float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
@@ -2035,7 +2040,7 @@ std::shared_ptr<const Sheet> LoadSheet() {
     if (!std::filesystem::is_regular_file(path, error)) {
         return nullptr;
     }
-    // Read into the heap: this runs on the game's pad fiber, whose stack is only 64 KiB.
+    // Read into the heap (it ran on the game's pad fiber, whose stack is only 64 KiB).
     std::vector<u8> file(std::min<uintmax_t>(std::filesystem::file_size(path, error), 64u << 20));
     if (FILE* f = _wfopen(path.c_str(), L"rb")) {
         file.resize(std::fread(file.data(), 1, file.size(), f));
@@ -2192,15 +2197,11 @@ void ExportPlayStationSheet(const u8* guest) {
 
 } // namespace Gow3Prompts
 
-extern "C" void gow3gpu_prompts_set_labels(int set, const char* const* labels, int count) {
-    using namespace Gow3Prompts;
-    if (set < 0 || set >= Sets) {
-        return;
-    }
-    Labels list(GOW3_PROMPT_COUNT);
-    for (int i = 0; i < std::min(count, int(GOW3_PROMPT_COUNT)); ++i) {
-        list[i] = labels[i] ? labels[i] : "";
-    }
+namespace Gow3Prompts {
+namespace {
+
+// Draws a label set's pictures and hands them to the texture hooks.
+void RenderLabels(int set, const Labels& list) {
 #ifndef GOW3_PROMPTS_TEST
     // The controller set: the player's sheet, read again each time (an edited sheet shows at the
     // next controls change or start); the default sheet written once.
@@ -2228,6 +2229,66 @@ extern "C" void gow3gpu_prompts_set_labels(int set, const char* const* labels, i
     if (SetOf(device.load()) == set) {
         InvalidateSeen();
     }
+}
+
+#ifndef GOW3_PROMPTS_TEST
+// 5 Dec 2026: drawing a set (the sheet's PNG, the font, both atlases) takes 30-300 ms, and it ran
+// in the pad call that changed the labels, holding the game's frame (a controller connecting
+// or going away). A thread of its own draws them now; only the newest labels of each set are
+// drawn, and the pictures already there show until then.
+struct LabelQueue {
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::optional<Labels> pending[Sets];
+    bool started = false;
+};
+LabelQueue& Queue() {
+    static LabelQueue queue;
+    return queue;
+}
+void LabelWorker() {
+    auto& queue = Queue();
+    for (;;) {
+        int set = 0;
+        Labels list;
+        {
+            std::unique_lock lock{queue.mutex};
+            queue.wake.wait(lock, [&] { return queue.pending[0].has_value() || queue.pending[1].has_value(); });
+            set = queue.pending[0] ? 0 : 1;
+            list = std::move(*queue.pending[set]);
+            queue.pending[set].reset();
+        }
+        RenderLabels(set, list);
+    }
+}
+#endif
+
+} // namespace
+} // namespace Gow3Prompts
+
+extern "C" void gow3gpu_prompts_set_labels(int set, const char* const* labels, int count) {
+    using namespace Gow3Prompts;
+    if (set < 0 || set >= Sets) {
+        return;
+    }
+    Labels list(GOW3_PROMPT_COUNT);
+    for (int i = 0; i < std::min(count, int(GOW3_PROMPT_COUNT)); ++i) {
+        list[i] = labels[i] ? labels[i] : "";
+    }
+#ifdef GOW3_PROMPTS_TEST
+    RenderLabels(set, list);
+#else
+    auto& queue = Queue();
+    {
+        std::scoped_lock lock{queue.mutex};
+        queue.pending[set] = std::move(list);
+        if (!queue.started) {
+            queue.started = true;
+            std::thread(LabelWorker).detach();
+        }
+    }
+    queue.wake.notify_one();
+#endif
 }
 
 extern "C" void gow3gpu_prompts_set_device(int next) {

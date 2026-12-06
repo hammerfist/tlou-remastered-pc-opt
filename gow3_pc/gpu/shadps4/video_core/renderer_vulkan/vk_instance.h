@@ -153,6 +153,11 @@ public:
         return features.samplerAnisotropy;
     }
 
+    /// gow3: the present mode FIFO Latest Ready (VK_EXT_present_mode_fifo_latest_ready) is on
+    bool IsFifoLatestReadySupported() const {
+        return fifo_latest_ready;
+    }
+
     /// Returns true if depth bounds testing is supported
     bool IsDepthBoundsSupported() const {
         return features.depthBounds;
@@ -665,6 +670,7 @@ private:
     bool device_fault{};
     bool memory_priority{};
     bool pageable_device_memory{};
+    bool fifo_latest_ready{};
     bool address_binding_report{};
     bool pipeline_binaries{};
     vk::PipelineBinaryKeyKHR pipeline_binary_global_key{};
